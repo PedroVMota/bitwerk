@@ -6,6 +6,7 @@
 //! another folder and deleted.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bw_core::{ComponentKind, Edit, LibraryRef, MacroId};
 use bw_io::library::{self, BadPart, LibEntry};
@@ -28,7 +29,7 @@ pub struct PartsCentre {
     pub docked: bool,
     search: String,
     selected: Option<PartRef>,
-    user: Vec<LibEntry>,
+    user: Arc<Vec<LibEntry>>,
     user_bad: Vec<BadPart>,
     scanned: bool,
     new_name: String,
@@ -46,8 +47,25 @@ impl PartsCentre {
         self.scanned = true;
         if let Some(dir) = Self::dir() {
             let _ = library::ensure_dir(&dir);
-            (self.user, self.user_bad) = library::scan(&dir);
+            let (user, bad) = library::scan(&dir);
+            self.found(user, bad);
         }
+    }
+
+    /// Takes over the result of a scan.
+    pub fn found(&mut self, user: Vec<LibEntry>, bad: Vec<BadPart>) {
+        (self.user, self.user_bad, self.scanned) = (Arc::new(user), bad, true);
+    }
+
+    #[must_use]
+    pub fn is_scanned(&self) -> bool {
+        self.scanned
+    }
+
+    /// The user's own parts, as of the last scan.
+    #[must_use]
+    pub fn user_parts(&self) -> Arc<Vec<LibEntry>> {
+        Arc::clone(&self.user)
     }
 
     pub fn select(&mut self, part: PartRef) {
@@ -57,7 +75,7 @@ impl PartsCentre {
     /// A library part by key (built-in or user).
     #[must_use]
     pub fn find(&self, key: &str) -> Option<&LibEntry> {
-        library::builtin().iter().chain(&self.user).find(|e| e.key == key)
+        library::builtin().iter().chain(self.user.iter()).find(|e| e.key == key)
     }
 }
 
@@ -88,7 +106,7 @@ impl BitwerkApp {
             if id == root {
                 def.origin = Some(LibraryRef { key: e.key.clone(), hash: e.file.hash() });
             }
-            if let Err(err) = self.apply_root_edit(Edit::DefineMacro { id, def: std::sync::Arc::new(def) }) {
+            if let Err(err) = self.apply_root_edit(Edit::DefineMacro { id, def: Arc::new(def) }) {
                 self.status = format!("Could not import {}: {err}", e.name);
                 return None;
             }
@@ -139,14 +157,14 @@ impl BitwerkApp {
 
     pub fn export_macro(&mut self, id: MacroId) {
         let name = self.circuit.macros().def(id).map_or_else(|| "macro".into(), |d| d.name.clone());
-        let Some(mut path) = rfd::FileDialog::new()
-            .set_title("Export macro")
-            .add_filter("bitwerk macro", &[bw_io::bwmacro::MACRO_EXT])
-            .set_file_name(format!("{name}.{}", bw_io::bwmacro::MACRO_EXT))
-            .save_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Export macro")
+                .add_filter("bitwerk macro", &[bw_io::bwmacro::MACRO_EXT])
+                .set_file_name(format!("{name}.{}", bw_io::bwmacro::MACRO_EXT))
+                .save_file()
         };
+        let Some(mut path) = self.control.while_blocked(dialog) else { return };
         if path.extension().is_none_or(|e| e != bw_io::bwmacro::MACRO_EXT) {
             path.set_extension(bw_io::bwmacro::MACRO_EXT);
         }
@@ -171,13 +189,13 @@ impl BitwerkApp {
 
     /// Imports a `.bwmacro` file chosen by the user into the project.
     pub fn import_macro_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Import macro")
-            .add_filter("bitwerk macro", &[bw_io::bwmacro::MACRO_EXT])
-            .pick_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Import macro")
+                .add_filter("bitwerk macro", &[bw_io::bwmacro::MACRO_EXT])
+                .pick_file()
         };
+        let Some(path) = self.control.while_blocked(dialog) else { return };
         self.import_macro_path(&path);
     }
 
@@ -266,7 +284,7 @@ fn contents(app: &mut BitwerkApp, ui: &mut egui::Ui) {
             detail: format!("{n} in use"),
         });
     }
-    for e in library::builtin().iter().chain(&app.parts.user) {
+    for e in library::builtin().iter().chain(app.parts.user.iter()) {
         rows.push(Row {
             part: PartRef::Lib(e.key.clone()),
             folder: if e.is_builtin() {
@@ -387,10 +405,10 @@ fn details(app: &mut BitwerkApp, ui: &mut egui::Ui, place: &mut Option<PartRef>)
             ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
         }
     });
-    if let Some(link) = def.doc_link.clone() {
-        if ui.button("Open datasheet file").clicked() {
-            crate::macro_props::open_datasheet(app, &link);
-        }
+    if let Some(link) = def.doc_link.clone()
+        && ui.button("Open datasheet file").clicked()
+    {
+        crate::macro_props::open_datasheet(app, &link);
     }
     if let (Some(path), Some(dir)) = (user_path, PartsCentre::dir()) {
         ui.separator();

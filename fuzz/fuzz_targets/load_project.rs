@@ -18,6 +18,7 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(again.circuit.component_count(), project.circuit.component_count());
         assert_eq!(again.circuit.segment_count(), project.circuit.segment_count());
         assert_eq!(again.circuit.node_count(), project.circuit.node_count());
+        assert!(again.circuit.labels().eq(project.circuit.labels()));
         // Macro definitions survive with the same content hash.
         assert_eq!(again.circuit.macros().len(), project.circuit.macros().len());
         for (id, e) in project.circuit.macros().iter() {

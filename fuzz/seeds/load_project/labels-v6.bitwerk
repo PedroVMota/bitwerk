@@ -1,0 +1,38 @@
+(
+    format: "bitwerk",
+    version: 6,
+    name: "labels",
+    macros: [
+        (
+            id: (0),
+            name: "INV",
+            pins: [
+                (tag: (0), name: "A", dil: 0),
+                (tag: (1), name: "Y", dil: 0),
+            ],
+            hash: 0,
+            body: (
+                components: [
+                    (id: (0), kind: Tag(dir: In, tristate: false), pos: (x: 0, y: 0)),
+                    (id: (1), kind: Tag(dir: Out, tristate: false), pos: (x: 20, y: 0)),
+                    (id: (2), kind: Not, pos: (x: 10, y: 0)),
+                ],
+                labels: [
+                    (id: (2), label: "U1"),
+                ],
+            ),
+        ),
+    ],
+    circuit: (
+        components: [
+            (id: (0), kind: Switch(on: true), pos: (x: 0, y: 0)),
+            (id: (1), kind: Macro((0)), pos: (x: 10, y: 0)),
+            (id: (4), kind: Led, pos: (x: 30, y: 0)),
+        ],
+        labels: [
+            (id: (0), label: "A"),
+            (id: (1), label: "U1"),
+            (id: (4), label: "_out_1"),
+        ],
+    ),
+)

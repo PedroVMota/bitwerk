@@ -1,5 +1,6 @@
 //! The circuit canvas: egui-wgpu paint callback + mouse interaction.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use bw_core::{ComponentId, ComponentKind, GridPos, NodeId, PinDir, PinRef, SegmentId, SwitchMode, WireEnd};
@@ -176,14 +177,61 @@ fn reach(app: &BitwerkApp) -> f32 {
 }
 
 /// Draws the canvas and handles its input. Returns the canvas rect.
-#[allow(clippy::too_many_lines, reason = "one input handler per gesture")]
 pub fn canvas_ui(app: &mut BitwerkApp, ui: &mut egui::Ui, snap_shot: &Arc<Snapshot>) -> Rect {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let viewport = v(rect.size());
-    let local = |p: Pos2| v(p - rect.min);
-    let hover = resp.hover_pos().map(local);
+    let hover = resp.hover_pos().map(|p| v(p - rect.min));
 
     navigate(app, ui, &resp, rect);
+    let diff = crate::diff_view::begin(app, ui, rect);
+    if diff.view_only {
+        look_only(app, &resp);
+    } else if edit(app, ui, &resp, rect, snap_shot).is_break() {
+        return rect;
+    }
+
+    // ---- GPU canvas --------------------------------------------------
+    let view =
+        FrameView { camera: app.camera, viewport_points: viewport, pixels_per_point: ui.ctx().pixels_per_point() };
+    app.prepare_canvas(&view, &diff.values(snap_shot));
+    diff.paint(app, ui, rect, &view, || egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback));
+
+    if !diff.view_only {
+        draw_overlays(app, ui, rect, hover, snap_shot);
+    }
+    crate::diff_view::end(app, ui, rect, &resp);
+    rect
+}
+
+/// The canvas shows another version of the circuit: an edit would change
+/// what the user does not see. Dragging moves the view.
+fn look_only(app: &mut BitwerkApp, resp: &egui::Response) {
+    if resp.dragged_by(egui::PointerButton::Primary) {
+        app.camera.pan_by(v(resp.drag_delta()));
+    }
+    // Delete and rotate act on the selection.
+    app.clear_selection();
+    (app.wire_draft, app.drag, app.box_select, app.hover_net) = (None, None, None, None);
+    if let Some(p) = app.pressed.take()
+        && app.levels.len() == p.depth
+    {
+        set_switch_level(app, p.id, p.rest, ComponentKind::Switch { on: p.rest, mode: SwitchMode::Momentary });
+    }
+}
+
+/// Handles the gestures that select and edit. Breaks if another circuit was
+/// opened and this frame is over.
+#[allow(clippy::too_many_lines, reason = "one input handler per gesture")]
+fn edit(
+    app: &mut BitwerkApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    rect: Rect,
+    snap_shot: &Arc<Snapshot>,
+) -> ControlFlow<()> {
+    let viewport = v(rect.size());
+    let local = |p: Pos2| v(p - rect.min);
+    let hover = resp.hover_pos().map(local);
     if app.tool != Tool::Wire {
         app.wire_draft = None;
     }
@@ -192,15 +240,16 @@ pub fn canvas_ui(app: &mut BitwerkApp, ui: &mut egui::Ui, snap_shot: &Arc<Snapsh
 
     // ---- primary-button interaction ----------------------------------
     let shift = ui.input(|i| i.modifiers.shift);
-    interact_press(app, ui, &resp, hover.map(|p| world_at(&app.camera, p)), snap_shot);
-    if resp.drag_started_by(egui::PointerButton::Primary) && app.tool == Tool::Select {
-        if let Some(p) = resp.interact_pointer_pos().map(local) {
-            let w = world_at(&app.camera, p);
-            app.drag = if shift { None } else { start_drag(app, w) };
-            if app.drag.is_none() {
-                // Dragging empty space draws a selection box.
-                app.box_select = Some((w, w));
-            }
+    interact_press(app, ui, resp, hover.map(|p| world_at(&app.camera, p)), snap_shot);
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && app.tool == Tool::Select
+        && let Some(p) = resp.interact_pointer_pos().map(local)
+    {
+        let w = world_at(&app.camera, p);
+        app.drag = if shift { None } else { start_drag(app, w) };
+        if app.drag.is_none() {
+            // Dragging empty space draws a selection box.
+            app.box_select = Some((w, w));
         }
     }
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -236,30 +285,29 @@ pub fn canvas_ui(app: &mut BitwerkApp, ui: &mut egui::Ui, snap_shot: &Arc<Snapsh
     }
     if resp.double_clicked() && matches!(app.tool, Tool::Select | Tool::Interact) {
         // Double-click a macro instance: open it in place.
-        if let Some(p) = resp.interact_pointer_pos().map(local) {
-            if let Some(id) = pick_component(app, world_at(&app.camera, p)) {
-                if matches!(app.shown().component(id).map(|c| c.kind), Some(ComponentKind::Macro(_))) {
-                    app.enter_instance(id);
-                    return rect;
-                }
-            }
+        if let Some(p) = resp.interact_pointer_pos().map(local)
+            && let Some(id) = pick_component(app, world_at(&app.camera, p))
+            && matches!(app.shown().component(id).map(|c| c.kind), Some(ComponentKind::Macro(_)))
+        {
+            app.enter_instance(id);
+            return ControlFlow::Break(());
         }
-    } else if resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos().map(local) {
-            let w = world_at(&app.camera, p);
-            if shift && app.tool == Tool::Select {
-                if let Some(id) = pick_component(app, w) {
-                    if !app.multi.remove(&id) {
-                        app.multi.insert(id);
-                        if let Some(s) = app.selection.take() {
-                            app.multi.insert(s);
-                        }
-                    }
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos().map(local)
+    {
+        let w = world_at(&app.camera, p);
+        if shift && app.tool == Tool::Select {
+            if let Some(id) = pick_component(app, w)
+                && !app.multi.remove(&id)
+            {
+                app.multi.insert(id);
+                if let Some(s) = app.selection.take() {
+                    app.multi.insert(s);
                 }
-            } else {
-                app.multi.clear();
-                click(app, w);
             }
+        } else {
+            app.multi.clear();
+            click(app, w);
         }
     }
     // Context menu: Edit Macro, Create Macro from Selection, Up one level.
@@ -269,17 +317,17 @@ pub fn canvas_ui(app: &mut BitwerkApp, ui: &mut egui::Ui, snap_shot: &Arc<Snapsh
     }
     resp.context_menu(|ui| context_menu(app, ui));
     // A part dragged from the Parts Centre and dropped here is placed.
-    if let Some(part) = resp.dnd_release_payload::<crate::parts::PartRef>() {
-        if let (Some(kind), Some(p)) = (app.place_part(&part), resp.hover_pos().map(local)) {
-            let (sw, sh) = kind.size();
-            let origin = snap(world_at(&app.camera, p) - gp(GridPos::new(sw, sh)) * 0.5);
-            match app.edit_place(kind, origin) {
-                Ok(id) => {
-                    app.selection = Some(id);
-                    app.tool = Tool::Select;
-                }
-                Err(e) => app.status = e.to_string(),
+    if let Some(part) = resp.dnd_release_payload::<crate::parts::PartRef>()
+        && let (Some(kind), Some(p)) = (app.place_part(&part), resp.hover_pos().map(local))
+    {
+        let (sw, sh) = kind.size();
+        let origin = snap(world_at(&app.camera, p) - gp(GridPos::new(sw, sh)) * 0.5);
+        match app.edit_place(kind, origin) {
+            Ok(id) => {
+                app.selection = Some(id);
+                app.tool = Tool::Select;
             }
+            Err(e) => app.status = e.to_string(),
         }
     }
     // Hovered wire → its whole net is highlighted (cached per revision).
@@ -288,15 +336,7 @@ pub fn canvas_ui(app: &mut BitwerkApp, ui: &mut egui::Ui, snap_shot: &Arc<Snapsh
         .and_then(|c| app.scene.pick_wire(world_at(&app.camera, c), reach(app)))
         .filter(|&s| app.shown().segment(s).is_some());
     update_hover_net(app, hovered_seg);
-
-    // ---- GPU canvas --------------------------------------------------
-    let view =
-        FrameView { camera: app.camera, viewport_points: viewport, pixels_per_point: ui.ctx().pixels_per_point() };
-    app.prepare_canvas(&view, snap_shot);
-    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, CanvasCallback));
-
-    draw_overlays(app, ui, rect, hover, snap_shot);
-    rect
+    ControlFlow::Continue(())
 }
 
 /// What a Select-tool drag grabs: a junction / bend, a component, a wire
@@ -479,34 +519,34 @@ fn draw_overlays(app: &BitwerkApp, ui: &egui::Ui, rect: Rect, hover: Option<Vec2
         );
     }
     // Inside a macro: the interface pin name next to each tag.
-    if let Some(def) = app.current_def().and_then(|d| app.circuit.macros().def(d)) {
-        if app.camera.zoom >= 4.0 {
-            for p in def.pins.iter().take(256) {
-                let Some(c) = app.shown().component(p.tag) else { continue };
-                let b = c.bounds();
-                let (anchor, align) = match c.kind {
-                    ComponentKind::Tag { dir: bw_core::TagDir::In, .. } => {
-                        (gp(b.min) + Vec2::new(-0.3, 1.0), egui::Align2::RIGHT_CENTER)
-                    }
-                    _ => (gp(b.max) + Vec2::new(0.3, -1.0), egui::Align2::LEFT_CENTER),
-                };
-                let size = (0.8 * app.camera.zoom).clamp(9.0, 22.0);
-                painter.text(
-                    to_screen(anchor),
-                    align,
-                    &p.name,
-                    egui::FontId::proportional(size),
-                    Color32::from_rgb(255, 214, 120),
-                );
-            }
+    if let Some(def) = app.current_def().and_then(|d| app.circuit.macros().def(d))
+        && app.camera.zoom >= 4.0
+    {
+        for p in def.pins.iter().take(256) {
+            let Some(c) = app.shown().component(p.tag) else { continue };
+            let b = c.bounds();
+            let (anchor, align) = match c.kind {
+                ComponentKind::Tag { dir: bw_core::TagDir::In, .. } => {
+                    (gp(b.min) + Vec2::new(-0.3, 1.0), egui::Align2::RIGHT_CENTER)
+                }
+                _ => (gp(b.max) + Vec2::new(0.3, -1.0), egui::Align2::LEFT_CENTER),
+            };
+            let size = (0.8 * app.camera.zoom).clamp(9.0, 22.0);
+            painter.text(
+                to_screen(anchor),
+                align,
+                &p.name,
+                egui::FontId::proportional(size),
+                Color32::from_rgb(255, 214, 120),
+            );
         }
     }
-    if let Some(id) = app.selection {
-        if let Some(c) = app.shown().component(id) {
-            let b = c.bounds();
-            let r = Rect::from_two_pos(to_screen(gp(b.min)), to_screen(gp(b.max))).expand(3.0);
-            painter.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Outside);
-        }
+    if let Some(id) = app.selection
+        && let Some(c) = app.shown().component(id)
+    {
+        let b = c.bounds();
+        let r = Rect::from_two_pos(to_screen(gp(b.min)), to_screen(gp(b.max))).expand(3.0);
+        painter.rect_stroke(r, 2.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Outside);
     }
     if let Some(line) = app.selected_segment.and_then(seg_line) {
         painter.line_segment(line, Stroke::new(wire_px + 3.0, Color32::from_white_alpha(170)));
@@ -533,6 +573,7 @@ fn draw_overlays(app: &BitwerkApp, ui: &egui::Ui, rect: Rect, hover: Option<Vec2
             }
         }
     }
+    crate::labels::draw(app, &painter, rect);
     let ghost = Stroke::new(1.5, Color32::from_rgb(120, 180, 255));
     match app.drag {
         Some(DragState::Component { id, to, .. }) => {
@@ -570,25 +611,24 @@ fn draw_overlays(app: &BitwerkApp, ui: &egui::Ui, rect: Rect, hover: Option<Vec2
     if let Some(cursor) = hover {
         let w = world_at(&app.camera, cursor);
         // Name of the pin under the cursor (memories have dozens).
-        if app.camera.zoom >= 6.0 {
-            if let Some((pin, pos, _)) = pick_pin(app, w) {
-                if let Some(c) = app.shown().component(pin.component) {
-                    let name = match c.kind {
-                        ComponentKind::Macro(s) => app
-                            .circuit
-                            .macros()
-                            .def(s.def)
-                            .and_then(|d| d.interface().get(usize::from(pin.pin)).map(|p| d.pins[p.index].name.clone()))
-                            .unwrap_or_default(),
-                        k => k.pin_name(pin.pin),
-                    };
-                    let at = to_screen(gp(pos)) + egui::vec2(8.0, -14.0);
-                    let galley = painter.layout_no_wrap(name, egui::FontId::monospace(11.0), Color32::from_gray(235));
-                    let bg = Rect::from_min_size(at, galley.size()).expand(3.0);
-                    painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
-                    painter.galley(at, galley, Color32::WHITE);
-                }
-            }
+        if app.camera.zoom >= 6.0
+            && let Some((pin, pos, _)) = pick_pin(app, w)
+            && let Some(c) = app.shown().component(pin.component)
+        {
+            let name = match c.kind {
+                ComponentKind::Macro(s) => app
+                    .circuit
+                    .macros()
+                    .def(s.def)
+                    .and_then(|d| d.interface().get(usize::from(pin.pin)).map(|p| d.pins[p.index].name.clone()))
+                    .unwrap_or_default(),
+                k => k.pin_name(pin.pin),
+            };
+            let at = to_screen(gp(pos)) + egui::vec2(8.0, -14.0);
+            let galley = painter.layout_no_wrap(name, egui::FontId::monospace(11.0), Color32::from_gray(235));
+            let bg = Rect::from_min_size(at, galley.size()).expand(3.0);
+            painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+            painter.galley(at, galley, Color32::WHITE);
         }
         match app.tool {
             Tool::Wire => {
@@ -665,14 +705,10 @@ fn draw_overlays(app: &BitwerkApp, ui: &egui::Ui, rect: Rect, hover: Option<Vec2
             }
             Tool::Select => {
                 // Junctions and bends are grabbable: show it.
-                if app.drag.is_none() {
-                    if let Some((_, pos)) = pick_node(app, w, reach(app), true) {
-                        painter.circle_stroke(
-                            to_screen(gp(pos)),
-                            5.0,
-                            Stroke::new(1.5, Color32::from_rgb(120, 180, 255)),
-                        );
-                    }
+                if app.drag.is_none()
+                    && let Some((_, pos)) = pick_node(app, w, reach(app), true)
+                {
+                    painter.circle_stroke(to_screen(gp(pos)), 5.0, Stroke::new(1.5, Color32::from_rgb(120, 180, 255)));
                 }
             }
             Tool::Interact => {}
@@ -774,9 +810,8 @@ fn click(app: &mut BitwerkApp, w: Vec2) {
                         if let Err(e) = app.apply_edit(bw_core::Edit::SetKind(id, kind)) {
                             app.status = e.to_string();
                         }
-                    } else if app.circuit_mut().set_kind(id, kind).is_ok() {
-                        app.sim.send(Command::SetSwitch(id, !on));
-                        app.mark_dirty();
+                    } else if let Err(e) = app.toggle_root_switch(id, !on, mode) {
+                        app.status = e.to_string();
                     }
                 }
             }
@@ -854,10 +889,10 @@ fn interact_press(app: &mut BitwerkApp, ui: &egui::Ui, resp: &egui::Response, w:
 fn set_switch_level(app: &mut BitwerkApp, id: ComponentId, level: bool, kind: ComponentKind) {
     if app.levels.is_empty() {
         app.sim.send(Command::SetSwitch(id, level));
-    } else if app.shown().component(id).is_some_and(|c| c.kind != kind) {
-        if let Err(e) = app.apply_edit(bw_core::Edit::SetKind(id, kind)) {
-            app.status = e.to_string();
-        }
+    } else if app.shown().component(id).is_some_and(|c| c.kind != kind)
+        && let Err(e) = app.apply_edit(bw_core::Edit::SetKind(id, kind))
+    {
+        app.status = e.to_string();
     }
 }
 

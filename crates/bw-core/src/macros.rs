@@ -251,11 +251,11 @@ impl MacroDef {
             })
             .collect();
         for n in &mut out {
-            if *n == 0 {
-                if let Some(free) = (1..=dil).find(|&k| used & (1 << k) == 0) {
-                    used |= 1 << free;
-                    *n = free;
-                }
+            if *n == 0
+                && let Some(free) = (1..=dil).find(|&k| used & (1 << k) == 0)
+            {
+                used |= 1 << free;
+                *n = free;
             }
         }
         out
@@ -489,10 +489,10 @@ impl MacroTable {
             if d == target {
                 return true;
             }
-            if seen.insert(d) {
-                if let Some(e) = self.entries.get(&d) {
-                    stack.extend(e.children.iter().copied());
-                }
+            if seen.insert(d)
+                && let Some(e) = self.entries.get(&d)
+            {
+                stack.extend(e.children.iter().copied());
             }
         }
         false
@@ -544,6 +544,10 @@ impl MacroTable {
             if let Some(note) = def.body.note(c.id) {
                 0xfdu8.hash(&mut h);
                 note.hash(&mut h);
+            }
+            if let Some(label) = def.body.label(c.id) {
+                0xfcu8.hash(&mut h);
+                label.hash(&mut h);
             }
             match c.kind {
                 ComponentKind::Macro(shape) => {
@@ -758,6 +762,9 @@ impl Circuit {
             }
             if let Some(n) = self.notes.get(&old) {
                 raw.notes.push(crate::circuit::NoteRecord { id: nid, note: n.clone() });
+            }
+            if let Some(l) = self.labels.get(old) {
+                raw.labels.push(crate::circuit::LabelRecord { id: nid, label: l.to_string() });
             }
         }
         // Classify the nets touching the selection.

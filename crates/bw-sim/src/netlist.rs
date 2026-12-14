@@ -685,20 +685,21 @@ impl SimState {
         let old_ff: HashMap<Vec<ComponentId>, (FlipFlopType, FfState)> =
             old.net.ffs.iter().zip(&old.ff).map(|(c, s)| (path(&old.net, c.prim), (c.ty, *s))).collect();
         for (cfg, st) in self.net.ffs.iter().zip(&mut self.ff) {
-            if let Some(&(ty, s)) = old_ff.get(&path(&self.net, cfg.prim)) {
-                if ty == cfg.ty {
-                    *st = FfState { clk: X, ..s };
-                }
+            if let Some(&(ty, s)) = old_ff.get(&path(&self.net, cfg.prim))
+                && ty == cfg.ty
+            {
+                *st = FfState { clk: X, ..s };
             }
         }
         let old_mem: HashMap<Vec<ComponentId>, (usize, u8)> =
             old.net.mems.iter().enumerate().map(|(i, m)| (path(&old.net, m.prim), (i, m.data_bits))).collect();
         for (i, cfg) in self.net.mems.iter().enumerate() {
-            if let Some(&(j, bits)) = old_mem.get(&path(&self.net, cfg.prim)) {
-                if bits == cfg.data_bits && old.mem[j].words.len() == self.mem[i].words.len() {
-                    self.mem[i].words.clone_from(&old.mem[j].words);
-                    self.mem[i].generation = old.mem[j].generation + 1;
-                }
+            if let Some(&(j, bits)) = old_mem.get(&path(&self.net, cfg.prim))
+                && bits == cfg.data_bits
+                && old.mem[j].words.len() == self.mem[i].words.len()
+            {
+                self.mem[i].words.clone_from(&old.mem[j].words);
+                self.mem[i].generation = old.mem[j].generation + 1;
             }
         }
     }
@@ -796,7 +797,13 @@ impl SimState {
     /// # Errors
     /// [`SimError::RaceCondition`] or [`SimError::BusContention`].
     pub fn write_memory_word(&mut self, id: ComponentId, addr: usize, value: u16) -> Result<(), SimError> {
-        let Some(i) = self.mem_index(id) else { return Ok(()) };
+        self.poke_memory_word(id, addr, value);
+        self.reevaluate(id)
+    }
+
+    /// [`Self::write_memory_word`] without propagating.
+    pub(crate) fn poke_memory_word(&mut self, id: ComponentId, addr: usize, value: u16) {
+        let Some(i) = self.mem_index(id) else { return };
         let mask = bw_core::memenc::width_mask(self.net.mems[i].data_bits);
         if let Some(w) = self.mem[i].words.get_mut(addr) {
             *w = value & mask;
@@ -805,7 +812,6 @@ impl SimState {
                 *v = value & mask;
             }
         }
-        self.reevaluate(id)
     }
 
     /// Replaces a memory's live and design contents and propagates.
@@ -813,16 +819,22 @@ impl SimState {
     /// # Errors
     /// [`SimError::RaceCondition`] or [`SimError::BusContention`].
     pub fn load_memory(&mut self, id: ComponentId, image: &MemoryImage) -> Result<(), SimError> {
-        let Some(i) = self.mem_index(id) else { return Ok(()) };
+        self.poke_memory(id, image);
+        self.reevaluate(id)
+    }
+
+    /// [`Self::load_memory`] without propagating.
+    pub(crate) fn poke_memory(&mut self, id: ComponentId, image: &MemoryImage) {
+        let Some(i) = self.mem_index(id) else { return };
         if image.len() == self.mem[i].words.len() {
             self.mem[i].words.clone_from(image);
             self.mem[i].generation += 1;
             self.net.mems[i].init = Arc::clone(image);
         }
-        self.reevaluate(id)
     }
 
-    fn reevaluate(&mut self, id: ComponentId) -> Result<(), SimError> {
+    /// Evaluates one component of the root circuit again and propagates.
+    pub(crate) fn reevaluate(&mut self, id: ComponentId) -> Result<(), SimError> {
         if let Some(&node) = self.net.node_of.get(&id) {
             self.pending.push(node);
         }
@@ -840,7 +852,7 @@ impl SimState {
         let mut edge = false;
         for k in 0..self.net.timed.len() {
             let t = self.net.timed[k];
-            if self.tick % u64::from(t.half_period.max(1)) == 0 {
+            if self.tick.is_multiple_of(u64::from(t.half_period.max(1))) {
                 let step = (self.step[k] + 1) % t.len.max(1);
                 self.step[k] = step;
                 let v = t.level(step);
@@ -974,11 +986,11 @@ impl SimState {
                                 }
                             }
                             let st = &mut self.mem[m as usize];
-                            if let Some(slot) = st.words.get_mut(a) {
-                                if *slot != w {
-                                    *slot = w;
-                                    st.generation += 1;
-                                }
+                            if let Some(slot) = st.words.get_mut(a)
+                                && *slot != w
+                            {
+                                *slot = w;
+                                st.generation += 1;
                             }
                         }
                     }

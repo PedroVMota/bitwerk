@@ -446,12 +446,11 @@ impl Scene {
                 s.dots += 1;
             }
             // An LED shows the level of the net at its input.
-            if let Some(p) = w.pin {
-                if let Some(&slot) = s.body_slot.get(&p.component) {
-                    if s.body_sig[slot as usize].len == 0 {
-                        s.bodies[slot as usize].net = net(id);
-                    }
-                }
+            if let Some(p) = w.pin
+                && let Some(&slot) = s.body_slot.get(&p.component)
+                && s.body_sig[slot as usize].len == 0
+            {
+                s.bodies[slot as usize].net = net(id);
             }
         }
         if s.bodies.is_empty() && s.wires.is_empty() {
@@ -667,11 +666,11 @@ impl Scene {
     pub fn pick_body(&self, p: Vec2) -> Option<ComponentId> {
         let mut hit: Option<u32> = None;
         self.query(p, p, |it| {
-            if let Item::Body(i) = it {
-                if self.body_id(i).is_some() {
-                    // Deterministic: highest slot wins (drawn last).
-                    hit = Some(hit.map_or(i, |h| h.max(i)));
-                }
+            if let Item::Body(i) = it
+                && self.body_id(i).is_some()
+            {
+                // Deterministic: highest slot wins (drawn last).
+                hit = Some(hit.map_or(i, |h| h.max(i)));
             }
         });
         hit.and_then(|s| self.body_id(s))

@@ -15,7 +15,7 @@ help:
 	@echo "bench      - headless 100k-object GPU frame-cost measurement"
 	@echo "sweep      - scripted 20 s GUI measurement on the 100k stress test (opens a window)"
 	@echo "icon       - render the app icon from code into assets/ (PNG + .icns via iconutil)"
-	@echo "bundle     - release build packaged as target/bitwerk.app (Info.plist + icon)"
+	@echo "bundle     - release build packaged as target/bitwerk.app (Info.plist + icon + bwerk)"
 	@echo "check-all  - fmt-check + lint + test + audit"
 
 build:
@@ -24,7 +24,9 @@ build:
 release:
 	$(CARGO) build --workspace --release
 
+# The AI chat needs `bwerk` beside the app.
 run:
+	$(CARGO) build -p bw-cli
 	$(CARGO) run -p bw-app
 
 test:
@@ -72,6 +74,7 @@ bundle: release
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	cp target/release/bitwerk $(APP)/Contents/MacOS/bitwerk
+	cp target/release/bwerk $(APP)/Contents/MacOS/bwerk
 	cp assets/Info.plist $(APP)/Contents/Info.plist
 	cp assets/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns
 	@echo "built $(APP) (open it with: open $(APP))"

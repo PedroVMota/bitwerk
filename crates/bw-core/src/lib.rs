@@ -13,6 +13,8 @@
 //! * every net has at most one driver (two outputs can never be shorted
 //!   together), except that several **tri-state** outputs may share a net (a
 //!   bus; the simulator resolves it and halts on bus contention);
+//! * a component label ([`is_valid_label`]) names one component of its
+//!   circuit, and disappears with it;
 //! * component parameters are within the documented limits, and memory
 //!   contents match their memory's size and data width.
 
@@ -21,6 +23,7 @@
 mod circuit;
 mod component;
 mod geom;
+mod label;
 pub mod macros;
 pub mod memenc;
 pub mod note;
@@ -28,8 +31,8 @@ pub mod stress;
 pub mod wiring;
 
 pub use circuit::{
-    Applied, Circuit, CircuitError, CircuitRaw, Edit, EvalMode, MAX_WIRE_VERTICES, MemoryImage, MemoryRecord,
-    NoteRecord,
+    Applied, Circuit, CircuitError, CircuitRaw, Edit, EvalMode, LabelRecord, MAX_WIRE_VERTICES, MemoryImage,
+    MemoryRecord, NoteRecord,
 };
 pub use component::{
     Color, Component, ComponentId, ComponentKind, DATA_WIDTHS, DIL_SIZES, FfTrigger, FlipFlopType, GateOp,
@@ -39,6 +42,7 @@ pub use component::{
     PinDir, PinRef, PinSide, Rotation, SEGMENTS, SwitchMode, TagDir, data_width_index, numeric_digits,
 };
 pub use geom::{GridPos, GridRect};
+pub use label::{MAX_LABEL_LEN, is_valid_label};
 pub use macros::{
     IfacePin, LibraryRef, MAX_DATASHEET_BYTES, MAX_DOC_LINK, MAX_FLAT_COMPONENTS, MAX_LIBRARY_KEY, MAX_MACRO_DEFS,
     MAX_MACRO_DEPTH, MAX_MACRO_NAME, MAX_PIN_NAME, MacroDef, MacroEntry, MacroPin, MacroPlan, MacroTable, Package,

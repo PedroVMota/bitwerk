@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::component::{Color, Component, ComponentId, ComponentKind, MacroId, PinRef, Rotation};
 use crate::geom::GridPos;
+use crate::label::{self, Labels, MAX_LABEL_LEN, is_valid_label};
 use crate::macros::{MAX_FLAT_COMPONENTS, MacroDef, MacroTable, pin_remap};
 use crate::memenc;
 use crate::note::Note;
@@ -79,6 +80,20 @@ pub enum CircuitError {
     NotAText(ComponentId),
     #[error("invalid text annotation {0:?} (too long, too many lines, control characters or bad height)")]
     BadNote(ComponentId),
+    #[error(
+        "invalid label \"{label}\" for component #{}: use a letter or _ first, then letters, digits and _ (at most {MAX_LABEL_LEN} characters)",
+        .id.0
+    )]
+    InvalidLabel { id: ComponentId, label: String },
+    /// `owner` already has this label.
+    #[error("label \"{label}\" is already used by component #{}", .owner.0)]
+    DuplicateLabel { label: String, owner: ComponentId },
+    /// A file labels a component it does not contain.
+    #[error("label \"{label}\" belongs to component #{}, which does not exist", .id.0)]
+    DanglingLabel { id: ComponentId, label: String },
+    /// A file labels one component twice.
+    #[error("component #{} has more than one label", .0.0)]
+    SeveralLabels(ComponentId),
 }
 
 /// How the simulator propagates changes (see `bw-sim`).
@@ -181,12 +196,16 @@ pub enum Edit {
     },
     /// Chooses how the simulator propagates changes (root circuit).
     SetEvalMode(EvalMode),
+    /// Sets (or removes, `None`) a component's label. Refused if the label
+    /// is invalid (see [`is_valid_label`]) or another component of this
+    /// circuit has it.
+    SetLabel(ComponentId, Option<Arc<str>>),
 }
 
 impl Edit {
     /// Does this edit change what the simulator computes (its netlist)?
-    /// Moves, rotations, wire geometry and memory contents do not: they
-    /// never change which pins are connected.
+    /// Moves, rotations, wire geometry, labels and memory contents do not:
+    /// they never change which pins are connected.
     #[must_use]
     pub const fn affects_netlist(&self) -> bool {
         !matches!(
@@ -200,6 +219,7 @@ impl Edit {
                 | Self::RemoveMacro(..)
                 | Self::SetColor(..)
                 | Self::SetNote { .. }
+                | Self::SetLabel(..)
         )
     }
 }
@@ -254,6 +274,8 @@ pub struct Circuit {
     pub(crate) memories: BTreeMap<ComponentId, MemoryImage>,
     /// Text and style of every text annotation.
     pub(crate) notes: BTreeMap<ComponentId, Note>,
+    /// Component labels (most circuits: few or none).
+    pub(crate) labels: Labels,
     /// Propagation semantics for the simulator (root circuit).
     pub(crate) eval: EvalMode,
     next_component: u32,
@@ -286,6 +308,14 @@ pub struct NoteRecord {
     pub note: Note,
 }
 
+/// On-disk shape of a component's label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelRecord {
+    pub id: ComponentId,
+    pub label: String,
+}
+
 /// On-disk shape of a circuit; converted to [`Circuit`] only after validation.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -300,6 +330,9 @@ pub struct CircuitRaw {
     /// Text annotations (format 5).
     #[serde(default)]
     pub notes: Vec<NoteRecord>,
+    /// Component labels (format 6).
+    #[serde(default)]
+    pub labels: Vec<LabelRecord>,
     /// Simulation semantics (format 5).
     #[serde(default)]
     pub eval: EvalMode,
@@ -326,6 +359,8 @@ struct CircuitRef<'a> {
     memories: Vec<MemoryRecordOut>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<NoteRecordOut<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    labels: Vec<LabelRecord>,
     #[serde(skip_serializing_if = "EvalMode::is_default")]
     eval: EvalMode,
 }
@@ -346,6 +381,7 @@ impl Serialize for Circuit {
             segments,
             memories,
             notes: note_recs,
+            labels: self.labels.iter().map(|(id, l)| LabelRecord { id, label: l.to_string() }).collect(),
             eval: self.eval,
         }
         .serialize(s)
@@ -432,6 +468,15 @@ impl Circuit {
                 .map_err(|e| CircuitError::BadMemory(rec.id, e))?;
             c.memories.insert(rec.id, Arc::new(words));
         }
+        for rec in raw.labels {
+            if !c.components.contains_key(&rec.id) {
+                return Err(CircuitError::DanglingLabel { id: rec.id, label: label::excerpt(&rec.label) });
+            }
+            if c.labels.get(rec.id).is_some() {
+                return Err(CircuitError::SeveralLabels(rec.id));
+            }
+            c.set_label(rec.id, Some(rec.label.into()))?;
+        }
         Ok(c)
     }
 
@@ -502,12 +547,14 @@ impl Circuit {
         n
     }
 
-    /// Same components, wiring and memory contents (definition equality).
+    /// Same components, labels, wiring and memory contents (definition
+    /// equality; the next component number does not count).
     #[must_use]
     pub fn content_eq(&self, o: &Self) -> bool {
         self.components == o.components
             && self.memories == o.memories
             && self.notes == o.notes
+            && self.labels == o.labels
             && self.eval == o.eval
             && self.wiring_records() == o.wiring_records()
     }
@@ -521,6 +568,93 @@ impl Circuit {
     /// Every text annotation's note, in id order.
     pub fn notes(&self) -> impl Iterator<Item = (ComponentId, &Note)> {
         self.notes.iter().map(|(&id, n)| (id, n))
+    }
+
+    /// A component's label, if it has one.
+    #[must_use]
+    pub fn label(&self, id: ComponentId) -> Option<&str> {
+        self.labels.get(id).map(AsRef::as_ref)
+    }
+
+    /// The component of this circuit (not of nested macros) with this label.
+    #[must_use]
+    pub fn find_label(&self, label: &str) -> Option<ComponentId> {
+        self.labels.find(label)
+    }
+
+    /// Every label, in component id order.
+    #[must_use]
+    pub fn labels(&self) -> impl ExactSizeIterator<Item = (ComponentId, &str)> {
+        self.labels.iter().map(|(id, l)| (id, l.as_ref()))
+    }
+
+    /// Sets (or removes) a component's label (see [`Edit::SetLabel`]).
+    ///
+    /// # Errors
+    /// The component does not exist, or the label is invalid or used by
+    /// another component.
+    pub fn set_label(&mut self, id: ComponentId, label: Option<Arc<str>>) -> Result<(), CircuitError> {
+        if !self.components.contains_key(&id) {
+            return Err(CircuitError::NoSuchComponent(id));
+        }
+        if let Some(l) = label.as_deref() {
+            if !is_valid_label(l) {
+                return Err(CircuitError::InvalidLabel { id, label: label::excerpt(l) });
+            }
+            if let Some(owner) = self.labels.find(l).filter(|&o| o != id) {
+                return Err(CircuitError::DuplicateLabel { label: l.into(), owner });
+            }
+        }
+        self.labels.set(id, label);
+        Ok(())
+    }
+
+    /// The number the next added component gets. Numbers are never reused
+    /// while a circuit is edited, but an older copy of it (an undo
+    /// snapshot) has an older counter: see [`Self::reserve_ids`].
+    #[must_use]
+    pub fn next_id(&self) -> ComponentId {
+        ComponentId(self.next_component)
+    }
+
+    /// Makes sure components added from now on are numbered `next` or
+    /// higher; never lowers the counter.
+    ///
+    /// Without this, undo followed by an addition gives a new component the
+    /// number of the one that was undone, and `#42` silently means
+    /// something else. To prevent it, raise the counter of the restored copy
+    /// to that of the circuit it replaces:
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use bw_core::{Circuit, ComponentKind, GridPos, Rotation};
+    /// # let snapshot = Arc::new(Circuit::new());
+    /// # let mut current = Arc::clone(&snapshot);
+    /// # Arc::make_mut(&mut current).add_component(ComponentKind::Led, GridPos::new(0, 0), Rotation::R0)?;
+    /// let next = current.next_id();
+    /// current = snapshot; // undo, redo, jump in the history
+    /// if current.next_id() < next {
+    ///     Arc::make_mut(&mut current).reserve_ids(next);
+    /// }
+    /// // ... then load `current` into the simulator.
+    /// # assert_eq!(current.next_id(), next);
+    /// # Ok::<(), bw_core::CircuitError>(())
+    /// ```
+    ///
+    /// The counter is part of what every copy of a circuit must agree on:
+    /// the simulator replays edits on its own copy and numbers the new
+    /// components itself. This is not an [`Edit`], so call it only where the
+    /// whole circuit is handed over afterwards (restoring a snapshot does
+    /// that anyway); a clone keeps the counter. After calling it on a
+    /// circuit the simulator already has, a reload is required.
+    ///
+    /// Macro bodies have their own counters. Raise the one of the working
+    /// copy of a body before editing it; storing the definition
+    /// ([`Edit::DefineMacro`]) carries it to every copy, without a reload.
+    /// Files do not store the counter: an opened circuit starts after its
+    /// highest number.
+    pub fn reserve_ids(&mut self, next: ComponentId) {
+        self.next_component = self.next_component.max(next.0);
     }
 
     /// How the simulator should propagate changes.
@@ -760,6 +894,7 @@ impl Circuit {
         self.index_kind(id, &comp.kind, false);
         self.memories.remove(&id);
         self.notes.remove(&id);
+        self.labels.set(id, None);
         Ok(comp)
     }
 
@@ -922,6 +1057,7 @@ impl Circuit {
                 self.set_eval_mode(*mode);
                 Ok(())
             }
+            Edit::SetLabel(id, label) => self.set_label(*id, label.clone()).map(|()| components.push(*id)),
         };
         let log = std::mem::take(&mut self.log);
         r?;
@@ -1079,5 +1215,128 @@ mod tests {
         let mut c = Circuit::new();
         let bad = ComponentKind::Gate { op: GateOp::Or, inputs: 200 };
         assert!(c.add_component(bad, GridPos::default(), Rotation::R0).is_err());
+    }
+
+    fn leds(n: i32) -> Circuit {
+        let mut c = Circuit::new();
+        for x in 0..n {
+            c.add_component(ComponentKind::Led, GridPos::new(4 * x, 0), Rotation::R0).unwrap();
+        }
+        c
+    }
+
+    fn set_label(id: u32, label: &str) -> Edit {
+        Edit::SetLabel(ComponentId(id), Some(label.into()))
+    }
+
+    #[test]
+    fn label_rules() {
+        let (a, b) = (ComponentId(0), ComponentId(1));
+        let mut c = leds(2);
+        let applied = c.apply(&set_label(0, "U1")).unwrap();
+        assert_eq!((applied.components, applied.connectivity), (vec![a], false));
+        assert_eq!((c.label(a), c.label(b)), (Some("U1"), None));
+        assert_eq!((c.find_label("U1"), c.find_label("u1")), (Some(a), None), "case-sensitive");
+        // Same name again: fine on the same component, refused on another.
+        c.apply(&set_label(0, "U1")).unwrap();
+        assert_eq!(c.apply(&set_label(1, "U1")), Err(CircuitError::DuplicateLabel { label: "U1".into(), owner: a }));
+        for bad in ["", "1U", "a b", "Ação", "a.b", &"x".repeat(33)] {
+            assert!(
+                matches!(c.apply(&set_label(1, bad)), Err(CircuitError::InvalidLabel { id, .. }) if id == b),
+                "{bad}"
+            );
+        }
+        assert_eq!(c.apply(&set_label(9, "X")), Err(CircuitError::NoSuchComponent(ComponentId(9))));
+        assert_eq!(c.labels().collect::<Vec<_>>(), vec![(a, "U1")], "refused edits change nothing");
+        // Renaming, removing the label and removing the component free the name.
+        c.apply(&set_label(0, &"x".repeat(32))).unwrap();
+        c.apply(&set_label(1, "U1")).unwrap();
+        c.apply(&Edit::SetLabel(b, None)).unwrap();
+        assert_eq!(c.find_label("U1"), None);
+        c.apply(&set_label(1, "U1")).unwrap();
+        c.apply(&Edit::RemoveComponent(b)).unwrap();
+        assert_eq!((c.find_label("U1"), c.label(b)), (None, None));
+        c.apply(&set_label(0, "U1")).unwrap();
+    }
+
+    #[test]
+    fn labels_are_content_and_copies_are_independent() {
+        let a = leds(2);
+        let mut b = a.clone();
+        b.apply(&set_label(0, "U1")).unwrap();
+        assert!(!a.content_eq(&b));
+        assert_eq!(a.find_label("U1"), None, "the snapshot is untouched");
+        let mut d = a.clone();
+        d.apply(&set_label(0, "U1")).unwrap();
+        assert!(d.content_eq(&b));
+        d.apply(&Edit::SetLabel(ComponentId(0), None)).unwrap();
+        assert!(d.content_eq(&a));
+    }
+
+    /// Undo, then add: with the counter raised the new component does not
+    /// take the number of the undone one, and an app and a simulator that
+    /// was given the restored circuit stay identical.
+    #[test]
+    fn reserved_numbers_survive_undo_and_replay() {
+        let mut app = leds(2);
+        let snapshot = app.clone();
+        app.add_component(ComponentKind::Led, GridPos::new(0, 9), Rotation::R0).unwrap();
+        app.remove_component(ComponentId(2)).unwrap();
+        assert_eq!(app.next_id(), ComponentId(3), "removing does not lower the counter");
+        let next = app.next_id();
+        app = snapshot;
+        assert_eq!(app.next_id(), ComponentId(2));
+        app.reserve_ids(next);
+        app.reserve_ids(ComponentId(0)); // never lowers
+        let mut sim = app.clone();
+        let add = Edit::AddComponent { kind: and2(), pos: GridPos::new(0, 9), rotation: Rotation::R0 };
+        for e in [add, set_label(3, "G1"), Edit::RemoveComponent(ComponentId(0))] {
+            assert_eq!(app.apply(&e), sim.apply(&e));
+        }
+        assert_eq!(app.find_label("G1"), Some(ComponentId(3)));
+        assert!(app.content_eq(&sim) && app.next_id() == sim.next_id());
+        app.reserve_ids(ComponentId(u32::MAX));
+        assert_eq!(
+            app.add_component(ComponentKind::Led, GridPos::default(), Rotation::R0),
+            Err(CircuitError::IdSpaceExhausted)
+        );
+    }
+
+    #[test]
+    fn labels_follow_components_into_macros_and_count_in_the_hash() {
+        let mut c = leds(3);
+        c.apply(&set_label(2, "OUT")).unwrap();
+        let plan = c.plan_macro(&[ComponentId(1), ComponentId(2)], "M").unwrap();
+        assert_eq!(plan.def.body.labels().collect::<Vec<_>>(), vec![(ComponentId(1), "OUT")]);
+        let hash = |def: &MacroDef| {
+            let mut t = MacroTable::default();
+            t.add(MacroId(0), Arc::new(def.clone())).unwrap();
+            t.get(MacroId(0)).unwrap().hash
+        };
+        let mut unlabelled = plan.def.clone();
+        unlabelled.body.set_label(ComponentId(1), None).unwrap();
+        // Else importing a labelled macro would reuse an unlabelled one.
+        assert_ne!(hash(&plan.def), hash(&unlabelled));
+        assert_ne!(plan.def, unlabelled);
+    }
+
+    /// Label edits and whole-circuit copies stay cheap on a large circuit
+    /// with every component labelled.
+    #[test]
+    fn labels_on_100k_components() {
+        let mut c = leds(100_000);
+        let start = std::time::Instant::now();
+        for i in 0..100_000 {
+            c.apply(&set_label(i, &format!("U{i}"))).unwrap();
+        }
+        assert_eq!(c.find_label("U99999"), Some(ComponentId(99_999)));
+        let set = start.elapsed();
+        let start = std::time::Instant::now();
+        let copy = c.clone();
+        let cloned = start.elapsed();
+        assert!(copy.content_eq(&c));
+        println!("label 100k: {set:?}, clone: {cloned:?}");
+        // Generous: an unoptimised build on a busy machine.
+        assert!(set + cloned < std::time::Duration::from_secs(10));
     }
 }

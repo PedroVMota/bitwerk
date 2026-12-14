@@ -24,27 +24,81 @@ Simulador de circuitos lógicos digitais para macOS: portas, interruptores, rel�
 - **Atalhos:** ⌘Z desfaz e ⇧⌘Z refaz no macOS; Ctrl+Z desfaz e Ctrl+Shift+Z (ou Ctrl+Y) refaz no Windows e no Linux. Também há os botões **Undo** / **Redo** na barra e o menu **Edit** no macOS. Dentro de um campo de texto, o Z continua a ser o desfazer do próprio campo.
 - **Painel History** (botão **History** na barra, ou ⌘H no macOS): o histórico é uma **árvore**, desenhada como um grafo de commits, com um passo por linha (`#1  Add component`, …). Se voltar atrás e fizer uma alteração *diferente*, o que lá estava não se perde: nasce um novo ramo, numa pista à direita do tronco, e o ramo antigo continua acessível. O passo atual fica realçado e o caminho até ele a cores; os outros ramos ficam esbatidos. Passar o rato por cima de um passo mostra o circuito como estava nesse momento, desenhado com os símbolos reais; clicar salta para esse estado. Refazer segue o ramo visitado mais recentemente.
 - Cada ação do utilizador (arrastar, apagar uma seleção, criar uma macro…) é **um** passo. Escrever num bloco de memória ou numa nota funde as edições seguidas num só passo. Edições dentro de uma macro também ficam no histórico.
-- O histórico guarda cópias do estado (partilhadas, não duplicadas, até à primeira edição seguinte) com um limite de 200 passos e cerca de 1,5 milhões de componentes + segmentos no total; saem primeiro as pontas de ramos mais antigas (e a raiz, se só tiver um filho), nunca o estado atual nem o caminho até ele. Abrir, criar ou importar um projeto recomeça o histórico. Ligar/desligar interruptores com a ferramenta Interact não é um passo.
+- O histórico guarda cópias do estado (partilhadas, não duplicadas, até à primeira edição seguinte) com um limite de 200 passos e cerca de 1,5 milhões de componentes + segmentos no total; saem primeiro as pontas de ramos mais antigas (e a raiz, se só tiver um filho), nunca o estado atual nem o caminho até ele. Abrir, criar ou importar um projeto recomeça o histórico. Ligar/desligar interruptores com a ferramenta Interact não é um passo: fica guardado no estado em que aconteceu, por isso desfazer o passo seguinte não o reverte.
+- Os passos feitos por uma sessão de IA têm uma pequena marca **AI** (passar o rato por cima diz de que sessão) e cada lote de alterações é um só passo, que nunca se funde com os do utilizador.
+- Os números dos componentes (`#42`) não voltam a ser usados na mesma sessão, nem depois de desfazer, também dentro das macros.
 - Restaurar um estado recarrega o simulador (o estado dos flip-flops recomeça; a simulação continua a correr se estava a correr).
+
+## Chat com IA
+
+A barra tem o botão **AI Chat** (⌘L no macOS, Ctrl+L no Windows e no Linux; também em View → *Show / Hide AI Chat*). Escreve-se o que se quer ("constrói um somador de 4 bits", "porque é que isto não conta?") e a IA altera o circuito aberto, testa-o e responde. Precisa do **Claude Code** instalado no computador e com a sessão iniciada: o bitwerk usa esse programa e essa conta, não traz nenhum, e nunca vê o *login*.
+
+> **O que sai do computador:** o programa de IA usa a rede. As mensagens e as partes do circuito que a IA lê vão para o fornecedor dela. O painel avisa antes da primeira utilização.
+
+- **Alterações à vista.** Cada lote de alterações entra inteiro ou não entra, e é um só passo no History. O que a IA fez fica marcado no *canvas* (contorno verde com `+` para o que é novo, transparente e tracejado com `−` para o que saiu, e assim por diante) até escolher **Keep**, **Undo** ou **Compare**. Compare mostra antes e depois sobrepostos, com um divisor, passo a passo ou pela tabela de verdade.
+- **Undo** volta ao estado anterior ao pedido. Se entretanto também alterou o circuito, o bitwerk pergunta: desfazer só o que a IA fez (quando é possível sem tocar no seu trabalho) ou voltar atrás por completo. O que fica para trás continua no History, noutro ramo.
+- **O que a IA pode fazer** escolhe-se por projeto: *View only* (só ver e testar em cópias), *Review first* (cada alteração é uma proposta que se aceita ou rejeita) ou *Edit* (as alterações entram logo). **Pause AI** bloqueia todas as alterações de imediato.
+- **Propostas.** A proposta é feita numa cópia; o circuito só muda com **Accept**, num único passo. Se o circuito mudar entretanto, a proposta é refeita sobre o circuito atual; se já não couber, o bitwerk diz porquê e não aplica nada.
+- **Ficheiros.** Gravar, abrir, criar, importar e exportar a pedido da IA pedem sempre autorização no painel, com o caminho completo. Um pedido que substitua um projeto com alterações por gravar é recusado.
+- **Editar ao mesmo tempo** é possível: os lotes da IA esperam enquanto se arrasta ou desenha um fio (até 2 s) e são refeitos se o circuito mudou. A IA é avisada do que o utilizador alterou.
+- `[U1]` numa mensagem é uma ligação: passar o rato realça o componente, clicar vai até ele. Os componentes selecionados seguem com a mensagem seguinte.
+- **Conversas por projeto.** Cada ficheiro tem as suas, guardadas na pasta de dados do bitwerk e nunca dentro do `.bitwerk`. *Save As* continua a conversa no ficheiro novo e deixa uma cópia no original. Abrir outro projeto termina a sessão de IA (pergunta primeiro, se estiver a trabalhar). O mesmo ficheiro aberto em duas janelas só pode usar o chat numa delas. Se um ficheiro foi movido, o painel oferece *Find previous chats…*.
+
+Limites desta versão: o chat e o `bwerk` precisam do macOS ou do Linux (em Windows a app funciona, mas sem eles) e até agora só foram experimentados no macOS; a IA coloca e lê macros, mas não altera as suas definições; os fios que desenha usam caminhos simples; só há uma sessão de IA por janela.
+
+### O comando `bwerk`
+
+A IA não mexe na app diretamente: corre o programa `bwerk`, que fala com o bitwerk por um *socket* local. Também se pode usar num terminal, ou em *scripts*, depois de ligar **View → Allow External Control (bwerk)** (fora do macOS, a caixa *External control* na barra), que fica desligado sempre que a app arranca:
+
+```sh
+bwerk status                  # projeto, revisão, simulação, acesso
+bwerk show                    # componentes e ligações, uma por linha
+bwerk apply "NAND de A e B" <<'EOF'
+add switch A at 0,0
+add switch B at 0,6
+add nand U1 at 12,3
+add led Y at 24,3
+connect A.out U1.in0
+connect B.out U1.in1
+connect U1.out Y.in0
+EOF
+bwerk table --in A,B --out Y  # tabela de verdade numa cópia
+bwerk help                    # todos os comandos
+```
+
+O `bwerk` tem de estar na mesma pasta que o `bitwerk` (`make bundle`, `make run` e os pacotes das *releases* tratam disso). Com `cargo run -p bw-app`, corra antes `cargo build -p bw-cli`; se faltar, o painel diz como o compilar. Um *build* de depuração oferece também um "Test script", que encena uma conversa curta sem IA nenhuma, e `bitwerk --chat-demo` abre só o painel.
+
+O plano e as decisões estão em [docs/AI-CHAT-PLAN.md](docs/AI-CHAT-PLAN.md) (em inglês).
 
 ## Prioridades
 
 1. **Desempenho.** A interface nunca pode engasgar ao fazer zoom ou *pan*, nem ao manipular muitos objetos. A simulação nunca bloqueia a interface.
-2. **Segurança do código.** Não há `unsafe`, todos os ficheiros são tratados como entrada hostil, não há rede e nada de um ficheiro é executado.
+2. **Segurança do código.** Não há `unsafe`, todos os ficheiros são tratados como entrada hostil, o bitwerk não abre ligações de rede (o programa de IA do chat, se for usado, abre) e nada de um ficheiro é executado.
 
 ## Arquitetura
 
 Guia da base de código para quem começa (em inglês): [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Workspace Cargo com cinco *crates*:
+Workspace Cargo com onze *crates*:
 
 | Crate | Função |
 |---|---|
 | `crates/bw-core` | Modelo do circuito: ids, componentes, pinos, macros (definições, *tags*, instâncias e a tabela de definições, ver [Macros](#macros-sub-circuitos-hierárquicos)), o grafo de fios (nós e segmentos ortogonais, ver [Fios](#fios-segmentos-nós-e-junções)), posições numa grelha inteira, conteúdo das memórias. Só dados, serializáveis com serde. As invariantes (segmentos horizontais ou verticais, nós soltos com pelo menos dois segmentos, no máximo um condutor por rede — exceto saídas tri-state, que podem partilhar a rede —, os parâmetros estão dentro dos limites, o conteúdo de cada memória tem o tamanho e a largura dela) são validadas na construção, em cada edição **e** na desserialização (`#[serde(try_from)]`). |
 | `crates/bw-sim` | Motor de simulação. Achata a hierarquia de macros (`flatten.rs`, com *templates* em *cache* por definição) e compila o circuito numa *netlist* plana em *struct-of-arrays* (CSR para o *fan-out* e para os condutores de cada rede) e avalia-a com atraso unitário, ciclos delta e lógica de quatro estados (`logic.rs`). Se a rede não estabiliza ao fim de `nós + 16` deltas, há *race condition*; se dois condutores tri-state ativos ficam na mesma rede depois de estabilizar, há *bus contention*. Nos dois casos a simulação para com erro. Corre numa thread própria. |
 | `crates/bw-render` | Renderizador wgpu (Metal). Desenho instanciado com um número pequeno e **constante** de chamadas de desenho (grelha, fios e corpos: um quadrado por corpo ao longe, ou uma chamada indireta por tipo de componente com os símbolos). A câmara é um único *uniform* de 192 bytes. A cena tem *slots* estáveis e é atualizada no lugar a cada edição (instâncias, R-tree e GPU); o *culling* corre na GPU (*compute shader*). O módulo `symbols` define os símbolos esquemáticos. Ver [Símbolos](#símbolos) e [Renderização e desempenho](#renderização-e-desempenho). Os shaders WGSL estão em `src/shaders/`. |
-| `crates/bw-io` | Formato de projeto (RON, com cabeçalho `format` e `version`, versão 5 com migração da 4, 3, 2 e 1), o formato `.bwmacro` (uma macro com as dependências), a biblioteca de peças (`library`: incluídas no binário e as do utilizador), a validação dos *links* de *datasheet* (`datasheet`) com limites rígidos, o formato `.map` de conteúdo de memória (`memmap`, que lê também os `.map` binários do Digital Works) e a importação e exportação do Digital Works (`dwm`: `reader` lê o *stream* de objetos, `convert` constrói o modelo, `export` constrói o grafo de objetos a partir do modelo e `writer` escreve-o com os mesmos programas de campos do leitor; ver [Importação do Digital Works](#importação-do-digital-works) e [Exportação para o Digital Works](#exportação-para-o-digital-works)). |
+| `crates/bw-io` | Formato de projeto (RON, com cabeçalho `format` e `version`, versão 6 com migração da 5, 4, 3, 2 e 1), o formato `.bwmacro` (uma macro com as dependências), a biblioteca de peças (`library`: incluídas no binário e as do utilizador), a validação dos *links* de *datasheet* (`datasheet`) com limites rígidos, o formato `.map` de conteúdo de memória (`memmap`, que lê também os `.map` binários do Digital Works) e a importação e exportação do Digital Works (`dwm`: `reader` lê o *stream* de objetos, `convert` constrói o modelo, `export` constrói o grafo de objetos a partir do modelo e `writer` escreve-o com os mesmos programas de campos do leitor; ver [Importação do Digital Works](#importação-do-digital-works) e [Exportação para o Digital Works](#exportação-para-o-digital-works)). |
 | `crates/bw-app` | Binário eframe/egui: navegação na hierarquia (`hier.rs`), Parts Centre (`parts.rs`), propriedades de macros (`macro_props.rs`), paleta com ícones à esquerda, *canvas* GPU ao centro, propriedades à direita, barra com Run/Stop/Pause/Step, menu nativo do macOS (muda) e diálogos de ficheiro nativos (rfd). Inclui também o gerador do ícone da aplicação (`bw-icon`). |
+
+Os *crates* do chat com IA:
+
+| Crate | Função |
+|---|---|
+| `crates/bw-proto` | Mensagens entre o `bwerk` e o bitwerk (JSON, uma por linha), limites e a forma em texto dos lotes. |
+| `crates/bw-ipc` | O *socket* local: servidor (na app) e cliente (no `bwerk`), com verificação do utilizador, prazos e repetição segura. |
+| `crates/bw-cli` | O programa `bwerk`. |
+| `crates/bw-control` | Funções puras sobre um circuito: resumos, lotes tudo-ou-nada, verificação, tabelas de verdade e testes com relógio, diferenças e desfazer só um dos lados. |
+| `crates/bw-term` | O terminal escondido onde corre o programa de IA. |
+| `crates/bw-agent` | A interface comum das ferramentas de IA: Claude Code e uma IA encenada para testes. |
 
 ### Modelo de threads
 
@@ -66,7 +120,7 @@ Workspace Cargo com cinco *crates*:
 - A UI **nunca** fica à espera de um lock. Envia comandos por canal e, em cada frame, lê o *snapshot* mais recente com `ArcSwap::load_full`.
 - O motor publica *snapshots* no máximo a cada 8 ms e pede um *repaint* à UI. Corre os *ticks* em lotes limitados (10 000) para responder sempre a comandos. Se não consegue acompanhar o ritmo, descarta o atraso acumulado em vez de entrar em espiral.
 - O conteúdo das memórias **nunca** vai nos *snapshots*. Há um segundo `ArcSwap` só para a memória cuja janela está aberta (`Command::WatchMemory`): o motor copia-a no máximo a cada 100 ms e só quando mudou (cada memória tem um contador de alterações). Com a janela fechada, o custo é zero.
-- Uma edição (adicionar, mover, rodar, mudar o tipo, apagar, desenhar um fio, apagar um segmento, mover uma junção ou uma curva, arrastar um segmento, escrever na memória) é um `bw_core::Edit`. A UI aplica-o à sua cópia do circuito, corrige a cena no lugar com o que o modelo diz ter mudado (`Applied`: componentes, segmentos, nós e pinos tocados) e envia o **mesmo** `Edit` ao simulador, que o aplica à cópia dele. Como os ids são atribuídos de forma determinística (também os dos nós e segmentos, reutilizados por listas livres LIFO), as duas cópias ficam iguais sem nunca se partilhar nem clonar o circuito inteiro. Só abrir um ficheiro, criar um circuito novo ou gerar o teste de carga enviam o circuito completo (`Load`).
+- Uma edição (adicionar, mover, rodar, mudar o tipo, apagar, desenhar um fio, apagar um segmento, mover uma junção ou uma curva, arrastar um segmento, escrever na memória) é um `bw_core::Edit`. A UI aplica-o à sua cópia do circuito, corrige a cena no lugar com o que o modelo diz ter mudado (`Applied`: componentes, segmentos, nós e pinos tocados) e envia o **mesmo** `Edit` ao simulador, que o aplica à cópia dele. Como os ids são atribuídos de forma determinística (também os dos nós e segmentos, reutilizados por listas livres LIFO), as duas cópias ficam iguais sem nunca se partilhar nem clonar o circuito inteiro. Só abrir um ficheiro, criar um circuito novo, desfazer/refazer ou gerar o teste de carga enviam o circuito completo (`Load`). Um lote de edições de uma sessão de IA (`batch.rs`) segue o mesmo caminho, com um só comando `EditBatch` (500 edições num circuito de 100k componentes: ≈10 ms na UI).
 - O simulador agrupa as edições que encontra na fila e recompila a *netlist* uma única vez por lote. Um `Load` torna obsoletos os `Load`/`Edit` anteriores. As edições só geométricas não recompilam: mover e rodar componentes, mover junções e curvas, arrastar segmentos e editar a memória (nenhuma muda que pinos estão ligados; há um teste que o verifica com a *thread* do simulador). Ao recompilar depois de uma edição, o estado dos flip-flops e o conteúdo das memórias passam para a nova compilação (por id de componente), por isso editar um circuito a correr não apaga o contador nem a RAM. Só `Stop` (ou abrir outro circuito) repõe tudo.
 - Os níveis lógicos chegam à GPU com **2 bits por *slot* de sinal** (16 por palavra) num *storage buffer*. Cada pino de saída tem um *slot* de sinal (os de um componente são contíguos, por isso Q e Q̄ ou os 16 bits de dados de uma memória são `net`, `net + 1`, …). Cada *snapshot* traz os níveis já empacotados a 2 bits e, partilhado por compilação, a lista de pinos que conduzem cada rede (vários num barramento). A UI converte rede → *slots* uma vez por compilação. Enquanto o simulador recompila depois de uma edição, os componentes que não mudaram mantêm a cor.
 
@@ -176,9 +230,10 @@ As linhas de dados começam pelo endereço da primeira palavra e dois pontos, se
 
 ### Formato do projeto
 
-- **Versão 5** (atual): acrescenta os componentes novos (`Const(high: true)` = VCC, `Const(high: false)` = massa, `SeqGen(pattern: 11, len: 4, half_period: 10)`, `SevenSeg(common_anode: false)`, `Numeric(bits: 8, format: Hex, signed: false)`, `Text(w: 9, h: 3)`), o modo dos interruptores (`Switch(on: false, mode: Momentary)` ou `Pulse`; omitido para `Toggle`), a cor de um componente (`color: Some(Blue)`, omitida por omissão), as anotações (`notes: [(id: (4), note: (text: "Olá", height: 12, bold: true))]`) e o modo de simulação (`eval: Sequential`, omitido para o atraso unitário). Tudo tem valor por omissão, por isso os ficheiros 4 abrem sem conversão; um ficheiro "versão 4" que use alguma destas coisas é recusado. Antes desta mudança foram gravadas *fixtures* do formato 4 com o código anterior (`crates/bw-io/tests/fixtures/v4-*.bitwerk`, os cinco exemplos, incluindo `macros-demo` com macros): um teste verifica que abrem com os mesmos componentes, redes e *hashes* de macros, gravam como 5 e reabrem iguais. Os *hashes* de conteúdo das macros não mudam (a cor e a nota só entram no *hash* quando existem). O `.bwmacro` passa à versão 2 (os registos do formato 5); a versão 1 continua a abrir.
+- **Versão 6** (atual): acrescenta as etiquetas dos componentes (`labels: [(id: (3), label: "U1")]`, omitidas quando não há nenhuma), tanto no circuito principal como no corpo de cada macro. Uma etiqueta começa por uma letra ou `_`, continua com letras, algarismos e `_` (ASCII, até 32 caracteres, distingue maiúsculas de minúsculas) e é única dentro do seu circuito. Ao abrir um ficheiro, uma etiqueta inválida, repetida, de um componente que não existe, ou uma segunda etiqueta no mesmo componente, é recusada com uma mensagem que diz qual é. Os ficheiros 5 abrem sem conversão (há *fixtures* `crates/bw-io/tests/fixtures/v5-*.bitwerk`, gravadas com o código anterior: ao gravar só muda o número da versão); um ficheiro "versão 5" com etiquetas é recusado. As etiquetas só entram no *hash* de conteúdo das macros quando existem, por isso os *hashes* antigos não mudam. O `.bwmacro` passa à versão 3 (os registos do formato 6); as versões 2 e 1 continuam a abrir. A exportação para o Digital Works deixa as etiquetas de fora e o relatório diz quantas.
+- **Versão 5:** acrescenta os componentes novos (`Const(high: true)` = VCC, `Const(high: false)` = massa, `SeqGen(pattern: 11, len: 4, half_period: 10)`, `SevenSeg(common_anode: false)`, `Numeric(bits: 8, format: Hex, signed: false)`, `Text(w: 9, h: 3)`), o modo dos interruptores (`Switch(on: false, mode: Momentary)` ou `Pulse`; omitido para `Toggle`), a cor de um componente (`color: Some(Blue)`, omitida por omissão), as anotações (`notes: [(id: (4), note: (text: "Olá", height: 12, bold: true))]`) e o modo de simulação (`eval: Sequential`, omitido para o atraso unitário). Tudo tem valor por omissão, por isso os ficheiros 4 abrem sem conversão; um ficheiro "versão 4" que use alguma destas coisas é recusado. Antes desta mudança foram gravadas *fixtures* do formato 4 com o código anterior (`crates/bw-io/tests/fixtures/v4-*.bitwerk`, os cinco exemplos, incluindo `macros-demo` com macros): um teste verifica que abrem com os mesmos componentes, redes e *hashes* de macros, gravam como 5 e reabrem iguais. Os *hashes* de conteúdo das macros não mudam (a cor e a nota só entram no *hash* quando existem). O `.bwmacro` passa à versão 2 (os registos do formato 5); a versão 1 continua a abrir.
 - **Versão 4:** acrescenta macros. O ficheiro tem uma tabela `macros` com as definições usadas, por isso o projeto é autossuficiente e portável. Cada definição tem `id`, `name`, `pins` (`(tag: (0), name: "A", dil: 0)`), `package` (`Dil(14)`; omitido para a caixa), `datasheet`, `doc_link` e `origin` (opcionais), o `hash` de conteúdo (informativo; é recalculado ao carregar) e `body`, que é um circuito como o da raiz. As instâncias escrevem-se `kind: Macro((3))` e as *tags* `kind: Tag(dir: In, tristate: false)`. Ao carregar, as definições são construídas pela ordem das dependências (cada uma depois das que usa) e verificam-se ciclos, referências desconhecidas, profundidade, tamanho achatado (por definição e da raiz), número de definições, pinos e tamanho do *datasheet* antes de o projeto chegar à app.
-  - **`.bwmacro`:** uma macro com todas as dependências embutidas (`format: "bitwerk-macro", version: 1, root: (id), macros: [...]`, com os mesmos registos). Um ficheiro com definições que a raiz não usa é recusado. Ao importar, as definições com o mesmo *hash* já presentes no projeto são reutilizadas e as outras recebem ids livres.
+  - **`.bwmacro`:** uma macro com todas as dependências embutidas (`format: "bitwerk-macro", version: 3, root: (id), macros: [...]`, com os mesmos registos). Um ficheiro com definições que a raiz não usa é recusado. Ao importar, as definições com o mesmo *hash* já presentes no projeto são reutilizadas e as outras recebem ids livres.
   - **Migração da versão 3:** não há conversão (os ficheiros 3 não têm macros); um ficheiro "versão 3" que use *tags* ou macros é recusado. Antes desta mudança foram gravadas *fixtures* do formato 3 (`crates/bw-io/tests/fixtures/v3-*.bitwerk`, os quatro exemplos); um teste verifica que abrem com os mesmos componentes e redes, gravam como 4 e reabrem iguais. Todos os formatos antigos são gravados como 4.
 - **Versão 3:** os fios passam a ser um grafo. Em vez de `wires`, o circuito tem `nodes` e `segments`:
 
@@ -433,15 +488,17 @@ Fora do macOS não há menu nativo (os comandos estão na barra de ferramentas e
 
 ```sh
 make build        # cargo build --workspace
-make run          # cargo run -p bw-app
+make run          # compila o bwerk e corre a app
 make test         # cargo test --workspace
 make lint         # cargo clippy --workspace --all-targets -- -D warnings
 make release      # build otimizado (LTO thin, codegen-units=1, overflow-checks)
 make bench        # medição headless do custo por frame com 100k objetos
 make sweep        # medição automática de 20 s na app (abre uma janela)
 make icon         # redesenha o ícone a partir do código (PNG + assets/AppIcon.icns via iconutil)
-make bundle       # build release empacotado em target/bitwerk.app (Info.plist + ícone)
+make bundle       # build release empacotado em target/bitwerk.app (Info.plist + ícone + bwerk)
 ```
+
+Os testes da app correm a interface inteira sem janela (`crates/bw-app/src/headless.rs`). `BW_UI_PNG=<pasta> cargo test -p bw-app ui_pictures` desenha-a fora do ecrã, com a GPU, e grava imagens PNG. Os testes do chat (`control::tests`) usam o programa `bwerk` verdadeiro e uma IA encenada, sem *login* nem custos.
 
 ### Ícone e *bundle* macOS
 
@@ -466,18 +523,20 @@ O executável chama-se `bitwerk`. `bitwerk <ficheiro.bitwerk>` abre um projeto n
 - `bitwerk ficheiro.dwm`: importa um circuito do Digital Works no arranque e mostra o relatório (`--report` força-o, `--no-report` esconde-o);
 - `--import-dw-folder PASTA`: importa uma pasta de macros do Digital Works para a biblioteca do utilizador (abre o Parts Centre com o progresso);
 - `bitwerk FICHEIRO --export-dwm SAÍDA.dwm`: exporta um `.bitwerk` (ou um `.dwm` importado) para o Digital Works **sem abrir janela** e escreve o relatório no terminal (código de saída 0 se correu bem);
-- `--save-as-dwm SAÍDA.dwm`: o mesmo dentro da app (com o ficheiro aberto) e mostra a janela do relatório.
+- `--save-as-dwm SAÍDA.dwm`: o mesmo dentro da app (com o ficheiro aberto) e mostra a janela do relatório;
+- `--chat`: abre o painel do chat com IA; `--external-control`: aceita o comando `bwerk` de outros programas (como no menu View); `--chat-demo`: só o painel, com uma IA encenada.
 
 ### Utilização rápida
 
 - **Paleta (esquerda):** escolher uma ferramenta ou componente (ícones com o símbolo; o nome aparece ao passar o rato) e clicar no *canvas* para o colocar. Enquanto se escolhe o sítio, o símbolo aparece em transparência. "Gate inputs" define o número de entradas das portas. Tri-state, D-FF, RS-FF, JK-FF, RAM e ROM entram com as predefinições da doc (D por flanco ascendente e JK master-slave, os dois com PRE/CLR; RS latch; memória 256 × 8).
-- **Propriedades (direita):** tipo e modo de disparo dos flip-flops e PRE/CLR, tipo de memória, linhas de endereço e bits de dados, e *Edit contents…*. Mudar algo que altera os pinos (por exemplo o tamanho da memória) só é possível sem fios ligados.
+- **Propriedades (direita):** a etiqueta do componente (*label*, por exemplo `U1` ou `CLK`: letras sem acentos, algarismos e `_`, única em cada circuito ou macro; aplica-se com Enter ou ao sair do campo e um nome inválido ou repetido é explicado logo), tipo e modo de disparo dos flip-flops e PRE/CLR, tipo de memória, linhas de endereço e bits de dados, e *Edit contents…*. Mudar algo que altera os pinos (por exemplo o tamanho da memória) só é possível sem fios ligados.
 - **Select / move:** clicar num componente seleciona-o; clicar num fio seleciona o segmento. Arrastar no vazio desenha uma caixa de seleção e Shift-clique junta/retira componentes da seleção (para *Create Macro from Selection* ou apagar vários). Duplo clique numa macro abre-a (ver [Macros](#macros-sub-circuitos-hierárquicos)); o botão direito abre um menu de contexto (Edit Macro, Create Macro from Selection, New Macro, Parts Centre, Up One Level). Arrastar um componente move-o, e os fios ligados a ele esticam-se na ortogonal (*rubber-banding*). Arrastar uma junção ou uma curva (o cursor mostra um anel azul quando há uma por baixo) move-a; arrastar um segmento desloca-o na perpendicular. Durante o arrasto vê-se uma pré-visualização; a edição aplica-se ao largar. `Del`/`Backspace` apaga o segmento ou os componentes selecionados. O *pan* faz-se com o scroll de dois dedos ou arrastando com o botão do meio ou o direito.
+- **Etiquetas no *canvas*:** aparecem ao lado do componente, no primeiro lado sem pinos, a partir de um zoom em que se leem, e acompanham a rotação e o arrastar. *Show labels* na paleta (ou View → *Component Labels* no macOS) esconde-as; a escolha não é gravada entre sessões.
 - **Interact:** clicar num interruptor muda o seu estado (também com a simulação parada).
 - **Wire:** clicar num pino ou num fio existente para começar (num fio, o ponto mais próximo da grelha passa a ser uma junção). O troço até ao cursor é um L; `/` ou `Espaço` troca o lado da curva (horizontal ou vertical primeiro). Clicar no vazio fixa uma curva; clicar num pino, numa junção/curva ou num fio termina (num fio, cria uma junção). `Del`/`Backspace` tira a última curva; `Esc` cancela. Ligar duas saídas normais à mesma rede é recusado com uma mensagem na barra de estado. Tudo encaixa na grelha.
 - **Realce da rede:** com Select ou Wire, passar o rato sobre um fio realça a rede inteira (todos os segmentos ligados).
 - **Zoom:** roda do rato, *pinch* no trackpad ou Cmd + scroll, sempre centrado no cursor. **Pan:** scroll de dois dedos, arrastar com o botão do meio ou o direito, ou arrastar no vazio.
-- **Teclas:** `R` roda, `Del` ou `Backspace` apaga, F9 Run, F10 Stop, F11 Pause, F12 Step; ⇧⌘M Create Macro from Selection, ⌘E Edit Macro, ⌘↑ Up One Level, ⇧⌘P Parts Centre.
+- **Teclas:** `R` roda, `Del` ou `Backspace` apaga, F9 Run, F10 Stop, F11 Pause, F12 Step; ⌘L AI Chat; ⇧⌘M Create Macro from Selection, ⌘E Edit Macro, ⌘↑ Up One Level, ⇧⌘P Parts Centre.
 - **Macros:** ver [Macros](#macros-sub-circuitos-hierárquicos). O exemplo `examples/macros-demo.bitwerk` tem um contador de décadas a alimentar um *driver* BCD → 7 segmentos com sete LEDs, um somador de 4 bits com interruptores e LEDs e uma NAND quádrupla em DIL-14 (`bitwerk examples/macros-demo.bitwerk --run`; `--enter 3` abre o contador a correr).
 - **Menu Debug → Spawn Stress Test** (⇧⌘T): gera 100k componentes. O canto superior esquerdo mostra FPS, tempos de frame, o modo de desenho (tudo ou *culling* na GPU) e o progresso do *upload*. **Debug → Continuous Repaint** força o redesenho contínuo para medir.
 - Há exemplos em `examples/half-adder.bitwerk` (cada entrada chega às duas portas por uma junção, com o cruzamento clássico sem ponto), `examples/all-components.bitwerk` (os tipos combinacionais, vários números de entradas e rotações; as entradas A e B correm em barras com uma junção por porta; `bitwerk examples/all-components.bitwerk --style iec` mostra o estilo IEC), `examples/flipflops-memory.bitwerk` e `examples/bus-contention.bitwerk`. O `flipflops-memory` tem um contador **síncrono** de 4 bits feito com JK master-slave: o relógio chega aos quatro flip-flops por uma única linha com uma junção por flip-flop, tal como o *clear* comum; J e K de cada flip-flop estão ligados por uma junção (J = K = 1 no primeiro, Q0 no segundo, Q0·Q1 e Q0·Q1·Q2 no terceiro e no quarto, com duas portas AND). Tem também um barramento tri-state (uma linha vertical com os dois condutores e uma junção em T para o LED) escolhido por um interruptor e um NOT (o interruptor chega aos dois por uma junção), e uma RAM de 16 × 4 endereçada pelo contador (dados de entrada, R/W̄ e C̄S̄ em interruptores; o conteúdo inicial é um padrão que se vê a andar nos LEDs). Com `bitwerk examples/flipflops-memory.bitwerk --run` o contador anda logo, e `--memory-window 18` abre a memória. Um teste do simulador abre este exemplo e confirma que conta 0, 1, …, 15, 0.
@@ -508,9 +567,16 @@ Quando o PR é integrado na `main`, `.github/workflows/release.yml` calcula a ve
   - Há validação estrutural completa antes de qualquer dado chegar à aplicação.
   - Versões futuras dão um erro explícito.
   - A gravação é atómica (ficheiro temporário + `rename`).
-- **Sem rede:** nenhuma dependência de rede. O eframe é compilado sem a *feature* `links`, por isso nem sequer abre URLs. **Nada de um ficheiro é executado.**
+- **Rede:** o próprio bitwerk não abre nenhuma ligação de rede e não tem dependências para isso. **O chat com IA é diferente:** o programa de IA que ele arranca (o Claude Code do utilizador) usa a rede, e as mensagens e os dados do circuito que a IA lê são enviados ao fornecedor. Sem usar o chat, esse programa não arranca. **Nada de um ficheiro é executado.**
+- **Chat com IA e `bwerk`:**
+  - Não há porta TCP: é um *socket* local numa pasta privada (`0700`, *socket* `0600`), só para programas do mesmo utilizador, e só existe enquanto o chat é usado ou o controlo externo está ligado. Outro programa do mesmo utilizador pode ligar-se; os pedidos sem uma sessão conhecida são recusados, salvo com o controlo externo ligado. O identificador da sessão não é um segredo.
+  - A sessão determina o projeto; um pedido não pode escolher outro. Pedidos atrasados de um projeto fechado não mudam nada.
+  - O Claude Code arranca sem as configurações, *plugins* e conectores pessoais do utilizador, e só o `bwerk` corre sem perguntar; as outras ações que precisem de autorização pedem-na no painel, com o texto exato. As variáveis que o fariam cobrar por uso da API não lhe são passadas.
+  - Os textos de um circuito (etiquetas, notas, nomes de macros) são dados para a IA, não instruções, mas um modelo pode enganar-se: por isso há limites por lote, marcas no *canvas*, desfazer, cópia de recuperação e autorização para ficheiros.
+  - As mensagens da IA nunca se parecem com os cartões do bitwerk, e um endereço da *web* numa mensagem só abre no navegador depois de mostrado por inteiro e confirmado.
 - **Datasheets de macros:** o único sítio onde a app abre algo fora dela é o ficheiro de *datasheet* de uma macro, e só depois de um clique, só um ficheiro local regular com extensão pdf/html/htm/txt/md e sem permissão de execução, depois de canonicalizar o caminho, nunca um URL, e com `/usr/bin/open` sem *shell* (detalhes em [Macros](#macros-sub-circuitos-hierárquicos)).
 - **Biblioteca do utilizador:** só ficheiros `.bwmacro` dentro de `~/Library/Application Support/bitwerk/Parts`, sem seguir *links* simbólicos, com nomes saneados.
+- **Cópia de recuperação:** enquanto há alterações de uma sessão de IA por gravar, a app mantém uma cópia do projeto em `recovery`, na pasta de dados (`~/Library/Application Support/bitwerk` no macOS, `$XDG_DATA_HOME/bitwerk` ou `~/.local/share/bitwerk` no Linux, `%APPDATA%\bitwerk` no Windows), escrita fora da *thread* da UI, de forma atómica e no máximo a cada 20 s. É apagada ao gravar, ao trocar de projeto e ao sair normalmente. Se a app terminar de forma inesperada, o arranque seguinte pergunta se a quer recuperar (*Recover* / *Discard* / *Later*): abre como documento novo e **nunca** escreve por cima do ficheiro original. Cada processo tem a sua cópia, protegida por um *lock* do sistema, por isso duas janelas do bitwerk não se atrapalham. A variável `BITWERK_DATA_DIR` (caminho absoluto) muda esta pasta; a biblioteca de peças não a segue.
 - Dependências de fontes conhecidas, verificadas com `cargo-deny`.
 
 ### Ferramentas de segurança
@@ -525,7 +591,7 @@ make fuzz-check                       # só compila o crate de fuzzing (stable)
 ```
 
 - `deny.toml` aceita só licenças permissivas (MIT, Apache-2.0, BSD, ISC, Zlib, …). A única exceção são as fontes embutidas do egui (OFL/Ubuntu Font License, que são dados). Recusa qualquer *advisory* RustSec e qualquer fonte fora do crates.io, e avisa de versões duplicadas.
-- `fuzz/` é um workspace separado com os alvos `load_project` (agora também com macros: as definições voltam a ler-se com o mesmo *hash* e o tamanho achatado fica dentro do limite), `load_memory_map` e `load_macro` (`.bwmacro`: tabela válida e acíclica, a raiz usa todas as definições, volta a ler-se igual; *seeds* em `fuzz/seeds/load_macro`). Verificam que o *loader* de projetos e o *parser* de `.map` nunca entram em pânico e que tudo o que aceitam volta a ser lido igual depois de gravado (segmentos e nós incluídos). Há *seeds* do formato 3 (`fuzz/seeds/load_project/*-v3.bitwerk`). Como o *fuzzing* precisa de *nightly*, há também um teste em `stable` (`bw-io`, `mutation`) que faz 2100 mutações determinísticas dos números da parte dos fios (ids, coordenadas, pinos) dos exemplos: nenhuma pode dar pânico e tudo o que é aceite cumpre todas as invariantes do grafo e volta a ser lido igual.
+- `fuzz/` é um workspace separado com os alvos `load_project` (agora também com macros: as definições voltam a ler-se com o mesmo *hash* e o tamanho achatado fica dentro do limite), `load_memory_map` e `load_macro` (`.bwmacro`: tabela válida e acíclica, a raiz usa todas as definições, volta a ler-se igual; *seeds* em `fuzz/seeds/load_macro`). Verificam que o *loader* de projetos e o *parser* de `.map` nunca entram em pânico e que tudo o que aceitam volta a ser lido igual depois de gravado (segmentos e nós incluídos). Há *seeds* do formato 3 (`fuzz/seeds/load_project/*-v3.bitwerk`) e, com etiquetas, do formato atual (`labels-v6.bitwerk`, `labels-v3.bwmacro`). Como o *fuzzing* precisa de *nightly*, há também um teste em `stable` (`bw-io`, `mutation`) que faz 2100 mutações determinísticas dos números da parte dos fios (ids, coordenadas, pinos) dos exemplos: nenhuma pode dar pânico e tudo o que é aceite cumpre todas as invariantes do grafo e volta a ser lido igual.
 - O alvo `load_dwm` alimenta o importador do Digital Works (projeto, macro, *template* e `.map`) com bytes arbitrários: nada pode dar pânico e o que é aceite cumpre as invariantes e volta a ser lido depois de gravado. As *seeds* (`fuzz/seeds/load_dwm`) são *fixtures* oficiais. Em `stable`, o teste `bw-io/tests/dwm.rs` (`mutated_fixtures_never_panic`) faz 4000 mutações determinísticas de cinco *fixtures* (bits trocados, etiquetas e inteiros alterados, pedaços apagados ou repetidos; 508 são aceites e todas são válidas e voltam a ler-se), e `hostile_streams_are_clean_errors` corta um ficheiro em todos os tamanhos e testa classes desconhecidas, versões futuras, 300 mil níveis de aninhamento e uma memória com 2³¹ palavras.
 - O alvo `roundtrip_dwm` testa a exportação: qualquer *stream* que o leitor aceite é reescrito pelo `writer` e volta a ler-se como o mesmo grafo; qualquer circuito importado de um `.dwm` ou lido de um `.bitwerk` exporta sem pânico (só pode falhar por ser grande demais) e o resultado volta a importar.
 
@@ -541,8 +607,14 @@ bitwerk/
 │   ├── bw-core/          # modelo
 │   ├── bw-sim/           # motor de simulação (+ tests/sim.rs)
 │   ├── bw-render/        # renderizador wgpu (+ shaders WGSL, símbolos, testes GPU)
-│   ├── bw-io/            # formato de ficheiro, .map, .bwmacro, biblioteca (library/*.bwmacro), datasheets e importação do Digital Works (src/dwm; tests/fixtures: formatos 1–4 e fixtures/dwm)
-│   └── bw-app/           # aplicação eframe
+│   ├── bw-io/            # formato de ficheiro, .map, .bwmacro, biblioteca (library/*.bwmacro), datasheets e importação do Digital Works (src/dwm; tests/fixtures: formatos 1–5 e fixtures/dwm)
+│   ├── bw-proto/         # mensagens entre o bwerk e o bitwerk
+│   ├── bw-ipc/           # socket local
+│   ├── bw-cli/           # o comando bwerk
+│   ├── bw-control/       # resumos, lotes, testes e diferenças de circuitos
+│   ├── bw-term/          # terminal escondido
+│   ├── bw-agent/         # ferramentas de IA (prompts/: as instruções)
+│   └── bw-app/           # aplicação eframe (src/control: pedidos da IA; src/chat: painel; src/diff_view: diferença visual)
 ├── assets/               # ícone gerado por código (AppIcon.icns, AppIcon-256.png) e Info.plist
 ├── examples/             # half-adder, all-components, flipflops-memory, bus-contention, macros-demo
 ├── docs/dwm/             # formato .dwm / .dwt / .map do Digital Works e cobertura
@@ -563,7 +635,7 @@ bitwerk/
 - Gravar o projeto guarda o conteúdo de projeto das memórias e não o que a RAM escreveu durante a simulação.
 - Um JK em modo *latch* não existe (oscilaria). Um flip-flop com o relógio flutuante nunca dispara.
 - O atlas de símbolos ocupa ≈6 MiB na GPU (as 110 variantes de memória com os pinos rotulados). Constrói-se uma vez no arranque.
-- Ainda não há copiar/colar nem desfazer/refazer. A seleção múltipla serve para criar macros e apagar; arrastar move só o componente agarrado.
+- Ainda não há copiar/colar. A seleção múltipla serve para criar macros e apagar; arrastar move só o componente agarrado.
 - Macros: não há pinos bidirecionais, por isso um barramento conduzido dos dois lados não pode atravessar a fronteira de uma macro. A vista interior mostra o estado de uma instância, mas clicar num interruptor lá dentro muda a definição (todas as instâncias). Uma definição aberta sem instância não mostra estado. Editar dentro de uma macro clona o corpo da definição a cada edição (barato para macros de tamanho normal; um corpo com dezenas de milhares de componentes tornaria cada edição lenta). O *router* da biblioteca existe só no gerador (os fios criados por *Create Macro from Selection* são Ls simples e podem cruzar componentes). A pré-visualização do Parts Centre não mostra o estilo IEC (as macros só têm um estilo).
 - Com a simulação parada, o circuito combinacional continua a ser avaliado depois de cada edição, o que dá feedback imediato. O tempo (relógios) só avança com Run ou Step.
 - O menu nativo só existe em macOS. Noutras plataformas, a barra egui mostra Open/Save.

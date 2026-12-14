@@ -302,7 +302,7 @@ fn random_edit_sequence_matches_full_build() {
                 // Branch from the middle of a segment to some pin.
                 let sg = segs[r.below(segs.len())];
                 let (a, b) = c.segment_ends(sg).unwrap();
-                let p = GridPos::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+                let p = GridPos::new(i32::midpoint(a.x, b.x), i32::midpoint(a.y, b.y));
                 let other = ids[r.below(ids.len())];
                 let to = pin_of(&mut r, other);
                 Edit::AddWire { from: WireEnd::OnSegment(sg, p), to: WireEnd::Pin(to), via: vec![p.offset(0, 3)] }

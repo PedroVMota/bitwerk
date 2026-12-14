@@ -24,6 +24,12 @@ pub enum MenuAction {
     StressTest,
     ToggleContinuousRepaint,
     Style(SymbolStyle),
+    /// View → Component Labels.
+    ToggleLabels,
+    /// View → AI Chat.
+    ToggleChat,
+    /// View → Allow External Control.
+    ToggleExternal,
     CreateMacro,
     NewMacro,
     EditMacro,
@@ -59,6 +65,9 @@ const ITEMS: &[(&str, MenuAction)] = &[
     ("debug.repaint", MenuAction::ToggleContinuousRepaint),
     ("view.ansi", MenuAction::Style(SymbolStyle::Ansi)),
     ("view.iec", MenuAction::Style(SymbolStyle::Iec)),
+    ("view.labels", MenuAction::ToggleLabels),
+    ("view.chat", MenuAction::ToggleChat),
+    ("view.external", MenuAction::ToggleExternal),
     ("macro.create", MenuAction::CreateMacro),
     ("macro.new", MenuAction::NewMacro),
     ("macro.edit", MenuAction::EditMacro),
@@ -79,6 +88,12 @@ pub struct NativeMenu {
     /// View → symbol style check items (ANSI, IEC).
     #[cfg(target_os = "macos")]
     style_items: (muda::CheckMenuItem, muda::CheckMenuItem),
+    /// View → Component Labels.
+    #[cfg(target_os = "macos")]
+    labels_item: muda::CheckMenuItem,
+    /// View → Allow External Control.
+    #[cfg(target_os = "macos")]
+    external_item: muda::CheckMenuItem,
     /// Circuit → simulation mode check items (unit delay, sequential).
     #[cfg(target_os = "macos")]
     eval_items: (muda::CheckMenuItem, muda::CheckMenuItem),
@@ -122,6 +137,24 @@ impl NativeMenu {
         let _ = style;
     }
 
+    /// Shows whether component labels are drawn.
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
+    pub fn sync_labels(&self, shown: bool) {
+        #[cfg(target_os = "macos")]
+        self.labels_item.set_checked(shown);
+        #[cfg(not(target_os = "macos"))]
+        let _ = shown;
+    }
+
+    /// Shows whether other programs may use `bwerk`.
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
+    pub fn sync_external(&self, on: bool) {
+        #[cfg(target_os = "macos")]
+        self.external_item.set_checked(on);
+        #[cfg(not(target_os = "macos"))]
+        let _ = on;
+    }
+
     /// Shows which simulation mode is active.
     #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     pub fn sync_eval_mode(&self, mode: EvalMode) {
@@ -136,6 +169,7 @@ impl NativeMenu {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines, reason = "one menu after the other")]
 fn build(ctx: &egui::Context) -> Result<NativeMenu, muda::Error> {
     use muda::accelerator::Accelerator;
     use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -216,7 +250,12 @@ fn build(ctx: &egui::Context) -> Result<NativeMenu, muda::Error> {
     )?;
     let ansi = CheckMenuItem::with_id("view.ansi", "ANSI Symbols (distinctive shapes)", true, true, None);
     let iec = CheckMenuItem::with_id("view.iec", "IEC Symbols (rectangular)", true, false, None);
-    let view = Submenu::with_items("View", true, &[&ansi, &iec])?;
+    let labels = CheckMenuItem::with_id("view.labels", "Component Labels", true, true, None);
+    let chat = item("view.chat", "Show / Hide AI Chat", Some("CmdOrCtrl+L"));
+    let external = CheckMenuItem::with_id("view.external", "Allow External Control (bwerk)", true, false, None);
+    let separator = PredefinedMenuItem::separator;
+    let view =
+        Submenu::with_items("View", true, &[&ansi, &iec, &separator(), &labels, &separator(), &chat, &external])?;
     let debug = Submenu::with_items(
         "Debug",
         true,
@@ -237,5 +276,12 @@ fn build(ctx: &egui::Context) -> Result<NativeMenu, muda::Error> {
             ctx.request_repaint();
         }
     }));
-    Ok(NativeMenu { _menu: menu, style_items: (ansi, iec), eval_items: (unit, seq), rx })
+    Ok(NativeMenu {
+        _menu: menu,
+        style_items: (ansi, iec),
+        labels_item: labels,
+        external_item: external,
+        eval_items: (unit, seq),
+        rx,
+    })
 }

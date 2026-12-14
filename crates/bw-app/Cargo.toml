@@ -24,6 +24,11 @@ bw-core.workspace = true
 bw-sim.workspace = true
 bw-render.workspace = true
 bw-io.workspace = true
+bw-term.workspace = true
+bw-agent.workspace = true
+bw-control.workspace = true
+bw-ipc.workspace = true
+bw-proto.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
@@ -33,6 +38,10 @@ glam.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 crossbeam-channel.workspace = true
+pulldown-cmark.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+serde.workspace = true
 # PNG encoding for `bw-icon` (already in the tree through eframe).
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 

@@ -506,10 +506,10 @@ impl Stats {
 /// Visits component ids of bodies in a world rectangle (helper for scripts).
 pub fn bodies_in(scene: &bw_render::Scene, lo: Vec2, hi: Vec2, mut f: impl FnMut(ComponentId)) {
     scene.query(lo, hi, |it| {
-        if let Item::Body(i) = it {
-            if let Some(id) = scene.body_id(i) {
-                f(id);
-            }
+        if let Item::Body(i) = it
+            && let Some(id) = scene.body_id(i)
+        {
+            f(id);
         }
     });
 }
@@ -526,10 +526,10 @@ fn split_point(app: &BitwerkApp, out: PinRef) -> Option<WireEnd> {
             if found.is_some() {
                 return;
             }
-            if let Some((a, b)) = app.circuit.segment_ends(s) {
-                if (a.x - b.x).abs() + (a.y - b.y).abs() >= 2 {
-                    found = Some((s, GridPos::new((a.x + b.x) / 2, (a.y + b.y) / 2)));
-                }
+            if let Some((a, b)) = app.circuit.segment_ends(s)
+                && (a.x - b.x).abs() + (a.y - b.y).abs() >= 2
+            {
+                found = Some((s, GridPos::new(i32::midpoint(a.x, b.x), i32::midpoint(a.y, b.y))));
             }
         },
     );

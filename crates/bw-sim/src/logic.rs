@@ -290,11 +290,12 @@ pub fn flip_flop(
             }
         }
     }
-    if let Some((pre, clr)) = async_pins {
-        if settled(pre) && settled(clr) {
-            st.q = ff_async(pre, clr, st.q);
-            st.m = ff_async(pre, clr, st.m);
-        }
+    if let Some((pre, clr)) = async_pins
+        && settled(pre)
+        && settled(clr)
+    {
+        st.q = ff_async(pre, clr, st.q);
+        st.m = ff_async(pre, clr, st.m);
     }
     st.q
 }

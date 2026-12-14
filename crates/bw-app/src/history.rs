@@ -22,6 +22,18 @@
 //! [`COALESCE`] replace the last node (while it has no children) instead of
 //! adding one.
 //!
+//! Every node records who made it ([`Origin`]). A step with a name of its own
+//! ([`History::commit_named`]: multi-step actions, the batches of an AI
+//! session) is always a node of its own and never merges with its
+//! neighbours. Switches toggled on the canvas are not steps: they belong to
+//! the state they were toggled in, and are folded into its snapshot before
+//! that state is left ([`History::note_switch`]), so undoing a step never
+//! flips a switch the user had set before it.
+//!
+//! Component numbers are never given out twice in a session, although a
+//! snapshot remembers an older counter: restoring one raises it (see
+//! [`BitwerkApp::history_goto`]).
+//!
 //! Memory is bounded: at most [`MAX_STATES`] nodes and about [`MAX_WEIGHT`]
 //! components + wire segments in total. The oldest node goes first among the
 //! branch tips (leaves other than the current state) and the root when it has
@@ -40,6 +52,7 @@ use bw_core::{Circuit, ComponentId, ComponentKind, Edit, MacroId};
 use egui::{Color32, Pos2, Sense, Stroke, Vec2};
 
 use crate::app::BitwerkApp;
+use crate::journal::Origin;
 use crate::thumb::Thumb;
 
 /// Most nodes kept (including the root).
@@ -50,6 +63,8 @@ const MAX_WEIGHT: usize = 1_500_000;
 const COALESCE: Duration = Duration::from_secs(2);
 /// Size of the thumbnail in the hover tooltip.
 const PREVIEW_SIZE: Vec2 = Vec2::new(420.0, 280.0);
+/// The mark beside the steps of an AI session.
+const AI_COLOR: Color32 = Color32::from_rgb(170, 140, 250);
 /// Colours of the branch lanes.
 const LANE_COLORS: [Color32; 6] = [
     Color32::from_rgb(110, 170, 255),
@@ -71,6 +86,7 @@ struct State {
     /// Child last visited (the Redo target).
     resume: Option<StateId>,
     label: String,
+    origin: Origin,
     circuit: Arc<Circuit>,
     /// Retained size, for the memory budget.
     weight: usize,
@@ -82,7 +98,17 @@ struct State {
 impl State {
     fn new(parent: Option<StateId>, label: String, circuit: Arc<Circuit>, merge_key: Option<&'static str>) -> Self {
         let weight = circuit.component_count() + circuit.segment_count() + 1;
-        Self { parent, children: Vec::new(), resume: None, label, circuit, weight, merge_key, thumb: OnceCell::new() }
+        Self {
+            parent,
+            children: Vec::new(),
+            resume: None,
+            label,
+            origin: Origin::User,
+            circuit,
+            weight,
+            merge_key,
+            thumb: OnceCell::new(),
+        }
     }
 }
 
@@ -100,12 +126,8 @@ pub struct History {
     next_id: StateId,
     pending: Option<Pending>,
     committed_at: Instant,
-    /// Label for the macro-body edit being routed through the root (so the
-    /// entry reads "Move" rather than "Edit macro definition").
-    hint: Option<(String, Option<&'static str>)>,
-    /// Name for the next entry, overriding the edits' own (multi-step
-    /// actions such as creating a macro).
-    next_name: Option<String>,
+    /// Switches were toggled since the current state was recorded.
+    switched: bool,
     /// The panel is shown.
     pub open: bool,
     /// Scroll the panel to the current node on the next frame.
@@ -130,6 +152,8 @@ fn describe(edit: &Edit) -> (&'static str, Option<&'static str>) {
         Edit::SetColor(..) => ("Change colour", Some("colour")),
         Edit::SetNote { .. } => ("Edit note", Some("note")),
         Edit::SetEvalMode(_) => ("Change simulation mode", None),
+        // Applied when the typing is done: every one is a step.
+        Edit::SetLabel(..) => ("Change label", None),
     }
 }
 
@@ -145,8 +169,7 @@ impl History {
             next_id: 1,
             pending: None,
             committed_at: Instant::now(),
-            hint: None,
-            next_name: None,
+            switched: false,
             open: false,
             scroll_to_cursor: false,
         }
@@ -160,8 +183,7 @@ impl History {
         self.cursor = 0;
         self.next_id = 1;
         self.pending = None;
-        self.hint = None;
-        self.next_name = None;
+        self.switched = false;
         self.scroll_to_cursor = true;
     }
 
@@ -193,25 +215,11 @@ impl History {
         self.pending.is_none() && self.redo_target().is_some()
     }
 
-    /// Names the entry the edits of this pass will form.
-    pub fn name_next(&mut self, label: &str) {
-        self.next_name = Some(label.to_string());
-    }
-
-    /// Words the macro-body edit about to be routed through the root.
-    pub(crate) fn set_hint(&mut self, edit: Option<&Edit>) {
-        self.hint = edit.map(|e| {
-            let (l, k) = describe(e);
-            (l.to_string(), k)
-        });
-    }
-
-    /// An edit was applied to the root circuit.
+    /// An edit was applied. `edit` is the one to describe: for an edit inside
+    /// a macro the edit of its body, so that the step reads "Move component"
+    /// rather than "Edit macro definition".
     pub(crate) fn note_edit(&mut self, edit: &Edit) {
-        let (label, key) = self.hint.clone().unwrap_or_else(|| {
-            let (l, k) = describe(edit);
-            (l.to_string(), k)
-        });
+        let (label, key) = describe(edit);
         match &mut self.pending {
             Some(p) => {
                 p.count += 1;
@@ -219,8 +227,32 @@ impl History {
                     p.merge_key = None;
                 }
             }
-            None => self.pending = Some(Pending { label, count: 1, merge_key: key }),
+            None => self.pending = Some(Pending { label: label.to_string(), count: 1, merge_key: key }),
         }
+    }
+
+    /// A switch was toggled on the canvas: part of the current state, not a
+    /// step.
+    pub(crate) fn note_switch(&mut self) {
+        self.switched = true;
+    }
+
+    /// Folds toggled switches into the snapshot of the current state.
+    /// `circuit` must not have any other change: call it right before an edit
+    /// is applied or another state is restored.
+    pub(crate) fn absorb_switches(&mut self, circuit: &Arc<Circuit>) {
+        if self.pending.is_none()
+            && std::mem::take(&mut self.switched)
+            && let Some(n) = self.nodes.get_mut(&self.cursor)
+        {
+            n.circuit = Arc::clone(circuit);
+            n.thumb = OnceCell::new();
+        }
+    }
+
+    /// The edits noted since the last commit were taken back.
+    pub(crate) fn forget_pending(&mut self) {
+        self.pending = None;
     }
 
     /// Closes the current action: the circuit as it is now becomes a new
@@ -228,28 +260,57 @@ impl History {
     /// children). Called at the end of every UI pass.
     pub fn commit(&mut self, circuit: &Arc<Circuit>) {
         let Some(p) = self.pending.take() else { return };
-        let label =
-            self.next_name.take().unwrap_or(if p.count > 1 { format!("{} (×{})", p.label, p.count) } else { p.label });
-        let now = Instant::now();
-        let cur = self.cursor;
+        let label = if p.count > 1 { format!("{} (×{})", p.label, p.count) } else { p.label };
         let merge = p.merge_key.is_some_and(|k| {
-            let n = self.node(cur);
-            n.parent.is_some() && n.children.is_empty() && n.merge_key == Some(k) && now - self.committed_at < COALESCE
+            let n = self.node(self.cursor);
+            n.parent.is_some()
+                && n.children.is_empty()
+                && n.merge_key == Some(k)
+                && self.committed_at.elapsed() < COALESCE
         });
         if merge {
-            let parent = self.node(cur).parent;
-            self.nodes.insert(cur, State::new(parent, label, Arc::clone(circuit), p.merge_key));
+            let parent = self.node(self.cursor).parent;
+            self.nodes.insert(self.cursor, State::new(parent, label, Arc::clone(circuit), p.merge_key));
+            self.committed();
         } else {
-            let id = self.next_id;
-            self.next_id += 1;
-            self.nodes.insert(id, State::new(Some(cur), label, Arc::clone(circuit), p.merge_key));
-            if let Some(parent) = self.nodes.get_mut(&cur) {
-                parent.children.push(id);
-                parent.resume = Some(id);
-            }
-            self.cursor = id;
+            self.push(label, Origin::User, circuit, p.merge_key);
         }
-        self.committed_at = now;
+    }
+
+    /// Closes the current action as one step called `label`, made by
+    /// `origin`, and returns its state. The name is used for exactly that
+    /// step: without edits to close there is no step (`None`) and the name is
+    /// forgotten. The step never merges with the one before or after it; to
+    /// keep earlier edits out of it, [`Self::commit`] them first.
+    pub fn commit_named(&mut self, circuit: &Arc<Circuit>, label: &str, origin: Origin) -> Option<StateId> {
+        self.pending.take()?;
+        Some(self.push(label.to_string(), origin, circuit, None))
+    }
+
+    /// Adds a child of the current state and goes there.
+    fn push(
+        &mut self,
+        label: String,
+        origin: Origin,
+        circuit: &Arc<Circuit>,
+        merge_key: Option<&'static str>,
+    ) -> StateId {
+        let (id, cur) = (self.next_id, self.cursor);
+        self.next_id += 1;
+        self.nodes.insert(id, State { origin, ..State::new(Some(cur), label, Arc::clone(circuit), merge_key) });
+        if let Some(parent) = self.nodes.get_mut(&cur) {
+            parent.children.push(id);
+            parent.resume = Some(id);
+        }
+        self.cursor = id;
+        self.committed();
+        id
+    }
+
+    fn committed(&mut self) {
+        // Any switch toggled meanwhile is in the snapshot just taken.
+        self.switched = false;
+        self.committed_at = Instant::now();
         self.scroll_to_cursor = true;
         self.trim();
     }
@@ -371,6 +432,39 @@ impl History {
     }
 }
 
+impl History {
+    /// State on the canvas.
+    #[must_use]
+    pub fn current(&self) -> StateId {
+        self.cursor
+    }
+
+    /// The circuit of a state (`None`: dropped to save memory, or never
+    /// existed). State numbers start again when another project is opened.
+    #[must_use]
+    pub fn circuit_of(&self, id: StateId) -> Option<Arc<Circuit>> {
+        self.nodes.get(&id).map(|n| Arc::clone(&n.circuit))
+    }
+
+    /// Name of the step that led to a state.
+    #[must_use]
+    pub fn label_of(&self, id: StateId) -> Option<&str> {
+        self.nodes.get(&id).map(|n| n.label.as_str())
+    }
+
+    /// Who made a state.
+    #[must_use]
+    pub fn origin_of(&self, id: StateId) -> Option<&Origin> {
+        self.nodes.get(&id).map(|n| &n.origin)
+    }
+
+    /// The state a step was made from.
+    #[must_use]
+    pub fn parent_of(&self, id: StateId) -> Option<StateId> {
+        self.nodes.get(&id).and_then(|n| n.parent)
+    }
+}
+
 /// One row of the history graph.
 struct Row {
     id: StateId,
@@ -381,22 +475,29 @@ struct Row {
 impl BitwerkApp {
     /// Undo the last action.
     pub fn undo(&mut self) {
+        self.undo_as(&Origin::User);
+    }
+
+    /// Undo the last action on behalf of `origin` (only the change log tells
+    /// the difference). Returns whether there was one.
+    pub fn undo_as(&mut self, origin: &Origin) -> bool {
         self.history_commit();
-        if let Some(to) = self.history.undo_target() {
-            let what = self.history.node(self.history.cursor).label.clone();
-            self.history_goto(to);
-            self.status = format!("Undid: {what}");
-        } else {
+        let Some(to) = self.history.undo_target() else {
             self.status = "Nothing to undo".into();
-        }
+            return false;
+        };
+        let what = self.history.node(self.history.cursor).label.clone();
+        self.restore(to, origin, &format!("undid '{what}'"));
+        self.status = format!("Undid: {what}");
+        true
     }
 
     /// Redo the action that was undone.
     pub fn redo(&mut self) {
         self.history_commit();
         if let Some(to) = self.history.redo_target() {
-            self.history_goto(to);
             let what = self.history.node(to).label.clone();
+            self.restore(to, &Origin::User, &format!("redid '{what}'"));
             self.status = format!("Redid: {what}");
         } else {
             self.status = "Nothing to redo".into();
@@ -405,24 +506,49 @@ impl BitwerkApp {
 
     /// Commits the edits of this UI pass as one history entry.
     pub fn history_commit(&mut self) {
-        let circuit = Arc::clone(&self.circuit);
-        self.history.commit(&circuit);
+        self.journal.close();
+        self.history.commit(&self.circuit);
     }
 
-    /// Makes state `id` the current circuit.
+    /// Commits the edits made since the last commit as one step called
+    /// `label` (see [`History::commit_named`]).
+    pub fn history_commit_named(&mut self, label: &str, origin: Origin) -> Option<StateId> {
+        self.journal.close();
+        self.history.commit_named(&self.circuit, label, origin)
+    }
+
+    /// Makes state `id` the current circuit, on behalf of `origin`. Returns
+    /// `false` if it is the current one already, or is gone.
+    pub fn history_goto(&mut self, id: StateId, origin: &Origin) -> bool {
+        self.history_commit();
+        let Some(what) = self.history.nodes.get(&id).map(|n| n.label.clone()) else { return false };
+        self.restore(id, origin, &format!("went to step #{id} '{what}'"))
+    }
+
+    /// Makes state `id` the current circuit; `log` is the entry in the
+    /// change log.
     ///
     /// The state replaces the root circuit wholesale: the simulator reloads
     /// it (run state is kept, flip-flop state restarts) and the scene is
     /// rebuilt. Macro levels that were open are re-entered as far as their
-    /// definitions and instances still exist.
-    pub fn history_goto(&mut self, id: StateId) {
-        self.history_commit();
-        let Some(target) = self.history.go(id) else { return };
+    /// definitions and instances still exist. Component numbers given out
+    /// since the state was recorded stay used, in the root and in every macro
+    /// body.
+    fn restore(&mut self, id: StateId, origin: &Origin, log: &str) -> bool {
+        self.history.absorb_switches(&self.circuit);
+        let Some(target) = self.history.go(id) else { return false };
+        let next = self.circuit.next_id();
+        self.remember_body_ids();
         let was_inside: Vec<(MacroId, Option<ComponentId>)> = self.levels.iter().map(|l| (l.def, l.inst)).collect();
         let level_camera = self.camera;
 
         self.drop_levels();
         self.circuit = target;
+        // Before the simulator is given the circuit: both copies must number
+        // new components alike.
+        if self.circuit.next_id() < next {
+            self.circuit_mut().reserve_ids(next);
+        }
         self.multi.clear();
         self.clear_selection();
         self.macro_draft = None;
@@ -435,14 +561,9 @@ impl BitwerkApp {
             m.sync_eval_mode(self.circuit.eval_mode());
         }
         self.dirty = true;
+        self.journal.record(origin, log);
         self.commit_full();
-        // Small circuits: show the restored state in this very frame instead
-        // of waiting for the scene worker.
-        if self.circuit.component_count() + self.circuit.segment_count() <= 4000 {
-            let scene = Box::new(bw_render::Scene::build(&self.circuit, self.revision));
-            let old = std::mem::replace(&mut self.scene, scene);
-            self.scene_worker.retire(old);
-        }
+        self.build_small_scene();
 
         let mut reentered = false;
         for (def, inst) in was_inside {
@@ -462,6 +583,7 @@ impl BitwerkApp {
             self.camera = level_camera;
             self.fit_pending = false;
         }
+        true
     }
 
     /// The History panel: the tree of states drawn like a commit graph, one
@@ -557,10 +679,17 @@ impl BitwerkApp {
                     egui::FontId::proportional(13.0),
                     text_color,
                 );
-                let text_pos = Pos2::new(left + graph_w + 4.0, rect.center().y - galley.size().y * 0.5);
-                painter.with_clip_rect(rect).galley(text_pos, galley, text_color);
+                let clipped = painter.with_clip_rect(rect);
+                let mut x = left + graph_w + 4.0;
+                if state.origin.as_ai().is_some() {
+                    x += ai_mark(&clipped, Pos2::new(x, rect.center().y), on_path) + 5.0;
+                }
+                clipped.galley(Pos2::new(x, rect.center().y - galley.size().y * 0.5), galley, text_color);
                 resp.clone().on_hover_ui(|ui| {
                     ui.label(format!("#{}  {}", row.id, state.label));
+                    if let Some(ai) = state.origin.as_ai() {
+                        ui.colored_label(AI_COLOR, format!("Made by {}", ai.name));
+                    }
                     let (rect, _) = ui.allocate_exact_size(PREVIEW_SIZE, Sense::hover());
                     let thumb = state.thumb.get_or_init(|| Thumb::build(&state.circuit));
                     thumb.paint(ui.painter(), rect, style, dark);
@@ -570,17 +699,30 @@ impl BitwerkApp {
                 }
             }
         });
-        if let Some(id) = jump {
-            self.history_goto(id);
+        if let Some(id) = jump
+            && self.history_goto(id, &Origin::User)
+        {
             self.status = format!("Went to #{id}: {}", self.history.node(id).label);
         }
     }
+}
+
+/// Draws the small "AI" badge with its left edge at `at`; returns its width.
+fn ai_mark(painter: &egui::Painter, at: Pos2, strong: bool) -> f32 {
+    let color = if strong { AI_COLOR } else { AI_COLOR.gamma_multiply(0.5) };
+    let galley = painter.layout_no_wrap("AI".into(), egui::FontId::proportional(9.0), color);
+    let size = galley.size() + Vec2::new(6.0, 2.0);
+    let rect = egui::Rect::from_min_size(Pos2::new(at.x, at.y - size.y * 0.5), size);
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    size.x
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::many_single_char_names, reason = "short test fixtures")]
     use super::*;
+    use crate::headless::{Headless, led, switch};
     use bw_core::{GridPos, Rotation};
 
     fn add(c: &mut Arc<Circuit>, h: &mut History, x: i32) {
@@ -700,5 +842,169 @@ mod tests {
         assert!(!h.nodes.contains_key(&b), "the abandoned tip was dropped first");
         assert!(h.nodes.len() <= MAX_STATES);
         assert!(h.nodes.contains_key(&h.cursor));
+    }
+
+    fn memory_edit(h: &mut History, c: &Arc<Circuit>) -> StateId {
+        h.note_edit(&Edit::SetMemoryWord { id: ComponentId(0), addr: 0, value: 1 });
+        h.commit(c);
+        h.cursor
+    }
+
+    #[test]
+    fn a_name_is_used_once_and_only_for_its_own_step() {
+        let mut c = Arc::new(Circuit::new());
+        let mut h = History::new(Arc::clone(&c));
+        // Nothing to name: no step, and the name does not wait for one.
+        assert_eq!(h.commit_named(&c, "Create macro", Origin::User), None);
+        let a = step(&mut c, &mut h, 0);
+        assert_eq!(h.node(a).label, "Add component");
+        add(&mut c, &mut h, 10);
+        add(&mut c, &mut h, 20);
+        let ai = Origin::ai("s1", "Assistant", Some("r1"));
+        let b = h.commit_named(&c, "Add carry", ai.clone()).expect("a step");
+        assert_eq!((h.current(), h.node(b).label.as_str(), h.origin_of(b)), (b, "Add carry", Some(&ai)));
+        assert_eq!(h.circuit_of(b).expect("kept").component_count(), 3);
+        assert_eq!(h.circuit_of(h.parent_of(b).expect("parent")).expect("kept").component_count(), 1);
+        let d = step(&mut c, &mut h, 30);
+        assert_eq!((h.node(d).label.as_str(), h.origin_of(d)), ("Add component", Some(&Origin::User)));
+        assert!(h.circuit_of(99).is_none());
+    }
+
+    #[test]
+    fn a_named_step_never_merges_with_its_neighbours() {
+        let c = Arc::new(Circuit::new());
+        let mut h = History::new(Arc::clone(&c));
+        let first = memory_edit(&mut h, &c);
+        assert_eq!(memory_edit(&mut h, &c), first, "typing merges");
+        h.note_edit(&Edit::SetMemoryWord { id: ComponentId(0), addr: 1, value: 2 });
+        let named = h.commit_named(&c, "Fill memory", Origin::ai("s", "Assistant", None)).expect("a step");
+        assert_ne!(named, first);
+        let after = memory_edit(&mut h, &c);
+        assert_ne!(after, named);
+        assert_eq!(memory_edit(&mut h, &c), after);
+        assert_eq!(h.node(named).label, "Fill memory");
+    }
+
+    #[test]
+    fn switches_belong_to_the_state_they_were_toggled_in() {
+        let on =
+            |c: &Circuit| matches!(c.components().next().map(|c| c.kind), Some(ComponentKind::Switch { on, .. }) if on);
+        let mut c = Arc::new(Circuit::new());
+        let mut h = History::new(Arc::clone(&c));
+        let a = step(&mut c, &mut h, 0);
+        let kind = ComponentKind::Switch { on: true, mode: bw_core::SwitchMode::Toggle };
+        Arc::make_mut(&mut c).set_kind(ComponentId(0), kind).expect("a switch");
+        h.note_switch();
+        assert!(!on(&h.circuit_of(a).expect("kept")));
+        h.absorb_switches(&c);
+        let b = step(&mut c, &mut h, 10);
+        assert!(on(&h.circuit_of(a).expect("kept")), "undoing `b` leaves the switch on");
+        assert!(on(&h.circuit_of(b).expect("kept")));
+    }
+
+    /// The simulator numbers the components of its own copy: its outputs
+    /// show whether it agrees.
+    fn sim_knows(h: &mut Headless, id: ComponentId) {
+        h.until("the simulator", move |app| app.sim.snapshot().net_map.pins.contains(&(id, 0)));
+    }
+
+    fn wired_switch(h: &mut Headless, x: i32) -> ComponentId {
+        let id = switch(&mut h.app, x);
+        let to = led(&mut h.app, x + 4);
+        let pin = |component| bw_core::WireEnd::Pin(bw_core::PinRef { component, pin: 0 });
+        h.app.edit_wire(pin(id), pin(to), vec![]).expect("wired");
+        h.app.history_commit();
+        id
+    }
+
+    #[test]
+    fn undo_then_add_gives_a_new_number() {
+        let mut h = Headless::new();
+        let a = led(&mut h.app, 0);
+        h.app.undo();
+        let b = led(&mut h.app, 0);
+        assert!(b > a, "{b:?} after {a:?}");
+        // Going back further, along another branch and forward again.
+        h.app.undo();
+        h.app.redo();
+        h.app.undo();
+        let c = wired_switch(&mut h, 10);
+        assert!(c > b);
+        sim_knows(&mut h, c);
+    }
+
+    #[test]
+    fn numbers_inside_a_macro_are_not_reused_either() {
+        let mut h = Headless::new();
+        h.app.new_macro();
+        h.app.history_commit();
+        let def = h.app.current_def().expect("open");
+        let a = led(&mut h.app, 0);
+        h.app.undo();
+        assert_eq!(h.app.current_def(), Some(def), "still inside");
+        let b = led(&mut h.app, 0);
+        assert!(b > a);
+        h.app.undo();
+        // Also after leaving and opening it again.
+        h.app.go_up();
+        h.app.enter_def(def);
+        let c = led(&mut h.app, 0);
+        assert!(c > b);
+        // And while it was closed when the undo happened.
+        h.app.go_up();
+        h.app.undo();
+        h.app.enter_def(def);
+        let d = led(&mut h.app, 0);
+        assert!(d > c);
+        assert_eq!(h.app.circuit.macros().def(def).map(|m| m.body.next_id().0), Some(d.0 + 1));
+    }
+
+    #[test]
+    fn a_failed_macro_does_not_name_the_next_step() {
+        let mut h = Headless::new();
+        let a = led(&mut h.app, 0);
+        h.app.selection = Some(a);
+        h.app.create_macro_from_selection(&"x".repeat(bw_core::MAX_MACRO_NAME + 1));
+        assert_eq!(h.app.circuit.macros().len(), 0, "{}", h.app.status);
+        led(&mut h.app, 10);
+        assert_eq!(h.app.history.node(h.app.history.cursor).label, "Add component");
+        h.app.selection = Some(a);
+        h.app.create_macro_from_selection("M");
+        assert_eq!(h.app.history.node(h.app.history.cursor).label, "Create macro");
+    }
+
+    #[test]
+    fn every_change_moves_the_counter_and_is_logged() {
+        let mut h = Headless::new();
+        let start = h.app.journal.rev();
+        let a = switch(&mut h.app, 0);
+        let (scene_rev, rev) = (h.app.revision, h.app.journal.rev());
+        h.app.toggle_root_switch(a, true, bw_core::SwitchMode::Toggle).expect("a switch");
+        assert_eq!((h.app.revision, h.app.journal.rev()), (scene_rev, rev + 1));
+        h.app.edit_move(a, GridPos::new(3, 3));
+        h.app.undo();
+        assert!(h.app.undo_as(&Origin::ai("s", "Assistant", None)));
+        h.app.redo();
+        h.app.new_macro();
+        led(&mut h.app, 0);
+        h.app.replace_circuit(Circuit::new(), "other".into(), None);
+        let log: Vec<String> = h.app.journal.since(start).map(|c| c.text.clone()).collect();
+        assert_eq!(
+            log,
+            [
+                "added Switch #0",
+                "turned Switch #0 on",
+                "moved Switch #0",
+                "undid 'Move component'",
+                "undid 'Add component'",
+                "redid 'Add component'",
+                "added macro 'Macro 1'",
+                "added LED #0 in macro 'Macro 1'",
+                "opened another project: 'other'",
+            ]
+        );
+        let revs: Vec<u64> = h.app.journal.since(start).map(|c| c.rev - start).collect();
+        assert_eq!(revs, (1..=9).collect::<Vec<u64>>());
+        assert_eq!(h.app.journal.user_changes_since(start), 8, "one undo was not the user's");
     }
 }

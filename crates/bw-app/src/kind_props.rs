@@ -20,6 +20,7 @@ use crate::app::BitwerkApp;
 /// Drafts of the free-text properties of the selected component.
 #[derive(Debug, Default)]
 pub struct Drafts {
+    pub label: Option<crate::labels::LabelDraft>,
     note: Option<NoteDraft>,
     seq: Option<SeqDraft>,
 }
@@ -311,12 +312,11 @@ pub fn extra_editor(
     kind: &ComponentKind,
     color: Option<Color>,
 ) {
-    if has_color(kind) {
-        if let Some(Choice(c)) = color_combo(ui, color) {
-            if let Err(e) = app.apply_edit(Edit::SetColor(id, c)) {
-                app.status = e.to_string();
-            }
-        }
+    if has_color(kind)
+        && let Some(Choice(c)) = color_combo(ui, color)
+        && let Err(e) = app.apply_edit(Edit::SetColor(id, c))
+    {
+        app.status = e.to_string();
     }
     if matches!(kind, ComponentKind::Text { .. }) {
         note_editor(app, ui, id);
@@ -362,10 +362,11 @@ fn note_editor(app: &mut BitwerkApp, ui: &mut egui::Ui, id: ComponentId) {
     new.height = d.height;
     new.text = Note::sanitize_text(&d.text);
     d.text.clone_from(&new.text);
-    if new != note && new.is_valid() {
-        if let Err(e) = app.apply_edit(Edit::SetNote { id, note: new }) {
-            app.status = e.to_string();
-        }
+    if new != note
+        && new.is_valid()
+        && let Err(e) = app.apply_edit(Edit::SetNote { id, note: new })
+    {
+        app.status = e.to_string();
     }
 }
 

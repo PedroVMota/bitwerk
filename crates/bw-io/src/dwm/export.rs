@@ -872,6 +872,9 @@ impl<'t> Exporter<'t> {
     ) -> R<([u32; 6], HashMap<ComponentId, u32>)> {
         let mut lv = Level::default();
         let mut links: Vec<(u32, u32)> = Vec::new();
+        for _ in c.labels() {
+            self.notes.add(Severity::Unsupported, "component label left out (it stays in the bitwerk project)");
+        }
         // A VCC that only ties an RS latch's clock high (what the importer
         // makes of Digital Works' clockless RS bistable) is implied by the
         // bistable: leave it out, so import and export round-trip.
@@ -1543,7 +1546,7 @@ impl<'t> Exporter<'t> {
                 // only 2 apart vertically: alternate between two columns
                 // (the last stage in the right one) so neighbours never
                 // overlap.
-                let x_out = if (stages - 1 - s) % 2 == 0 { 4.0 } else { 0.0 };
+                let x_out = if (stages - 1 - s).is_multiple_of(2) { 4.0 } else { 0.0 };
                 let out = map((x_out, f32::midpoint(ya, yb)));
                 let ins = [map((x_out - 4.0, ya)), map((x_out - 4.0, yb))];
                 let (o, iv) = self.helper(gb, lv, if last { op } else { 4 }, &ins, out);

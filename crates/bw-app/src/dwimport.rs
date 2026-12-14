@@ -103,13 +103,13 @@ impl BitwerkApp {
     /// File → Import Digital Works…: asks for a `.dwm` file and imports it
     /// in the background.
     pub fn import_dw_dialog(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Digital Works circuit")
-            .add_filter("Digital Works circuit", &["dwm", "DWM"])
-            .pick_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Import Digital Works circuit")
+                .add_filter("Digital Works circuit", &["dwm", "DWM"])
+                .pick_file()
         };
+        let Some(path) = self.control.while_blocked(dialog) else { return };
         self.import_dw_path(&path);
     }
 
@@ -171,10 +171,8 @@ impl BitwerkApp {
 
     /// Parts Centre → Import Digital Works folder…
     pub fn import_dw_folder_dialog(&mut self) {
-        let Some(src) = rfd::FileDialog::new().set_title("Import a folder of Digital Works macros").pick_folder()
-        else {
-            return;
-        };
+        let dialog = || rfd::FileDialog::new().set_title("Import a folder of Digital Works macros").pick_folder();
+        let Some(src) = self.control.while_blocked(dialog) else { return };
         self.start_folder_import(src);
     }
 
@@ -222,31 +220,31 @@ impl BitwerkApp {
 
     /// Collects finished import workers (called once per frame; O(1)).
     pub(crate) fn poll_dw(&mut self) {
-        if let Some(rx) = &self.dw.file_job {
-            if let Ok((path, r)) = rx.try_recv() {
-                self.dw.file_job = None;
-                self.finish_dw_import(&path, r);
-            }
+        if let Some(rx) = &self.dw.file_job
+            && let Ok((path, r)) = rx.try_recv()
+        {
+            self.dw.file_job = None;
+            self.finish_dw_import(&path, r);
         }
-        if let Some(job) = &self.dw.folder {
-            if let Ok(result) = job.rx.try_recv() {
-                let Some(job) = self.dw.folder.take() else { return };
-                self.status = match &result {
-                    Ok(f) => format!(
-                        "Digital Works folder import{}: {} written, {} duplicates, {} not macros, {} failed",
-                        if f.cancelled { " cancelled" } else { "" },
-                        f.written.len(),
-                        f.duplicates.len(),
-                        f.not_macros.len(),
-                        f.failed.len()
-                    ),
-                    Err(e) => format!("Folder import failed: {e}"),
-                };
-                tracing::info!("{}", self.status);
-                self.dw.folder_result =
-                    Some(FolderOutcome { src: job.src, dest: job.dest, result, elapsed: job.started.elapsed() });
-                self.parts.rescan();
-            }
+        if let Some(job) = &self.dw.folder
+            && let Ok(result) = job.rx.try_recv()
+        {
+            let Some(job) = self.dw.folder.take() else { return };
+            self.status = match &result {
+                Ok(f) => format!(
+                    "Digital Works folder import{}: {} written, {} duplicates, {} not macros, {} failed",
+                    if f.cancelled { " cancelled" } else { "" },
+                    f.written.len(),
+                    f.duplicates.len(),
+                    f.not_macros.len(),
+                    f.failed.len()
+                ),
+                Err(e) => format!("Folder import failed: {e}"),
+            };
+            tracing::info!("{}", self.status);
+            self.dw.folder_result =
+                Some(FolderOutcome { src: job.src, dest: job.dest, result, elapsed: job.started.elapsed() });
+            self.parts.rescan();
         }
     }
 
@@ -321,10 +319,10 @@ pub fn show_report(app: &mut BitwerkApp, ctx: &egui::Context) {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if let Ok(r) = report {
-                    if ui.button("Copy as text").clicked() {
-                        ui.ctx().copy_text(r.to_text());
-                    }
+                if let Ok(r) = report
+                    && ui.button("Copy as text").clicked()
+                {
+                    ui.ctx().copy_text(r.to_text());
                 }
                 if ui.button("Close").clicked() {
                     close = true;

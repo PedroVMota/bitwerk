@@ -280,10 +280,10 @@ struct Wiring {
 
 impl Wiring {
     fn node(&mut self, pos: GridPos, pin: Option<PinRef>) -> u32 {
-        if let Some(p) = pin {
-            if let Some(&n) = self.pin_node.get(&p) {
-                return n;
-            }
+        if let Some(p) = pin
+            && let Some(&n) = self.pin_node.get(&p)
+        {
+            return n;
         }
         let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         self.nodes.push(NodeB { pos, pin });
@@ -692,16 +692,15 @@ impl<'g> Converter<'g> {
                 continue;
             }
             // Device name label → a text annotation next to it.
-            if o.bool(F::HasLabel) == Some(true) {
-                if let Some(lo) = self.typed(o.r(F::NameLabel), |c| c == Cls::GraphicText, "name label") {
-                    if let Some(n) = self.text_note(lo) {
-                        let id = new_id();
-                        let (pos, rot, color) = n.1;
-                        comps.push(Component { id, kind: n.0.kind(), pos, rotation: rot, color });
-                        notes.push(NoteRecord { id, note: n.0 });
-                        self.notes.count("text annotations", 1);
-                    }
-                }
+            if o.bool(F::HasLabel) == Some(true)
+                && let Some(lo) = self.typed(o.r(F::NameLabel), |c| c == Cls::GraphicText, "name label")
+                && let Some(n) = self.text_note(lo)
+            {
+                let id = new_id();
+                let (pos, rot, color) = n.1;
+                comps.push(Component { id, kind: n.0.kind(), pos, rotation: rot, color });
+                notes.push(NoteRecord { id, note: n.0 });
+                self.notes.count("text annotations", 1);
             }
             if o.bool(F::LogicHistory) == Some(true) {
                 self.notes.add(Severity::Unsupported, "Logic History membership (no Logic History window yet)");
@@ -744,17 +743,17 @@ impl<'g> Converter<'g> {
             let (pos, rotation) = place(kind, &pts, (centre.0 / PX, centre.1 / PX), rotations);
             let id = new_id();
             let comp = Component { id, kind, pos, rotation, color };
-            if let ComponentKind::Memory { data_bits, .. } = kind {
-                if let Some(words) = o.words(F::Words) {
-                    let mask = memenc::width_mask(data_bits);
-                    let mut w: Vec<u16> = words.iter().map(|&x| x & mask).collect();
-                    let n = kind.memory_words();
-                    if w.len() != n {
-                        self.notes.add(Severity::Warning, "memory contents of the wrong length padded / cut");
-                    }
-                    w.resize(n, 0);
-                    memories.push(MemoryRecord { id, words: memenc::encode(&w) });
+            if let ComponentKind::Memory { data_bits, .. } = kind
+                && let Some(words) = o.words(F::Words)
+            {
+                let mask = memenc::width_mask(data_bits);
+                let mut w: Vec<u16> = words.iter().map(|&x| x & mask).collect();
+                let n = kind.memory_words();
+                if w.len() != n {
+                    self.notes.add(Severity::Warning, "memory contents of the wrong length padded / cut");
                 }
+                w.resize(n, 0);
+                memories.push(MemoryRecord { id, words: memenc::encode(&w) });
             }
             if let ComponentKind::Tag { .. } = kind {
                 let (outer, name) = self.tag_link(o, mo);
@@ -1070,13 +1069,12 @@ impl<'g> Converter<'g> {
                     if let Some(&t) = tag_pos.get(&p.component) {
                         // The tag's pin: a free node joined to the outer pin.
                         let node = w.node(t, None);
-                        if let Some(Some(k)) = tag_outer.get(&p.component) {
-                            if let Some(&op) = outer.get(*k) {
-                                if let Some(c) = self.pin_centre(op).map(gp) {
-                                    let a = *anchor.entry(op).or_insert_with(|| w.node(c, None));
-                                    w.link(node, a);
-                                }
-                            }
+                        if let Some(Some(k)) = tag_outer.get(&p.component)
+                            && let Some(&op) = outer.get(*k)
+                            && let Some(c) = self.pin_centre(op).map(gp)
+                        {
+                            let a = *anchor.entry(op).or_insert_with(|| w.node(c, None));
+                            w.link(node, a);
                         }
                         node
                     } else if let Some(&nid) = ids.get(&p.component) {
@@ -1492,10 +1490,10 @@ impl<'g> Converter<'g> {
         let package = dil_package(&outer_pos);
         let name = self.unique_name(name);
         let mut datasheet = datasheet.to_string();
-        if let Some(ds) = mo.str(F::Datasheet).map(str::trim).filter(|s| !s.is_empty()) {
-            if !datasheet.contains(ds) {
-                let _ = write!(datasheet, "\nOriginal datasheet file: {ds}");
-            }
+        if let Some(ds) = mo.str(F::Datasheet).map(str::trim).filter(|s| !s.is_empty())
+            && !datasheet.contains(ds)
+        {
+            let _ = write!(datasheet, "\nOriginal datasheet file: {ds}");
         }
         let (def, _) = make_def(&name, level, package, datasheet, &self.table)?;
         let id = self.table.free_id().ok_or_else(|| ConvError("too many macro definitions".into()))?;

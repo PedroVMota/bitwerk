@@ -58,6 +58,17 @@ pub fn open(app: &mut BitwerkApp, id: ComponentId) {
     app.sim.send(Command::WatchMemory(Some(id)));
 }
 
+/// The root circuit was changed by something other than this window: closes
+/// it if its memory is gone, and shows what is stored now.
+pub fn root_changed(app: &mut BitwerkApp) {
+    let Some(win) = app.memory_window.as_mut() else { return };
+    win.shadow = None;
+    let kind = app.circuit.component(win.id).map(|c| c.kind);
+    if !matches!(kind, Some(ComponentKind::Memory { .. })) {
+        close(app);
+    }
+}
+
 pub fn close(app: &mut BitwerkApp) {
     if app.memory_window.take().is_some() {
         app.sim.send(Command::WatchMemory(None));
@@ -131,7 +142,7 @@ pub fn show(app: &mut BitwerkApp, ctx: &egui::Context) {
                     win.confirm_clear = true;
                 }
                 if ui.button("Load…").on_hover_text("Load a memory map (.map)").clicked() {
-                    match load_map(kind) {
+                    match app.control.while_blocked(|| load_map(kind)) {
                         Ok(Some((w, note))) => {
                             edit = Some(Edit::SetMemory { id, words: Arc::from(w) });
                             win.message = note;
@@ -142,7 +153,8 @@ pub fn show(app: &mut BitwerkApp, ctx: &egui::Context) {
                 }
                 ui.menu_button("Save…", |ui| {
                     if ui.button("bitwerk map (text)…").on_hover_text("Readable hex text, any width").clicked() {
-                        win.message = save_map(&words, data_bits, label, MapFormat::Bitwerk);
+                        let save = || save_map(&words, data_bits, label, MapFormat::Bitwerk);
+                        win.message = app.control.while_blocked(save);
                         ui.close();
                     }
                     if ui
@@ -150,7 +162,8 @@ pub fn show(app: &mut BitwerkApp, ctx: &egui::Context) {
                         .on_hover_text("The binary .map Digital Works 3.0.5 loads (16-bit words)")
                         .clicked()
                     {
-                        win.message = save_map(&words, data_bits, label, MapFormat::DigitalWorks);
+                        let save = || save_map(&words, data_bits, label, MapFormat::DigitalWorks);
+                        win.message = app.control.while_blocked(save);
                         ui.close();
                     }
                 });
@@ -280,7 +293,8 @@ pub fn show(app: &mut BitwerkApp, ctx: &egui::Context) {
             }
             _ => {}
         }
-        match app.apply_edit(e) {
+        // Always a memory of the root, also if a macro was opened since.
+        match app.apply_root_edit(e) {
             Ok(_) => win.shadow = Some((generation, Arc::from(shown))),
             Err(err) => win.message = err.to_string(),
         }

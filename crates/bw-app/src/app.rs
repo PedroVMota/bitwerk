@@ -1,17 +1,18 @@
 //! Application state, panels and command dispatch.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bw_core::{
     Applied, Circuit, CircuitError, ComponentId, ComponentKind, DATA_WIDTHS, Edit, EvalMode, FfTrigger, FlipFlopType,
-    GateOp, GridPos, MemoryType, NumFormat, SegmentId, SwitchMode, WireEnd,
+    GateOp, GridPos, MacroId, MemoryType, NumFormat, SegmentId, SwitchMode, WireEnd,
 };
 use bw_render::{Camera, CanvasRenderer, DrawMode, FrameView, Scene, SymbolKind, SymbolStyle};
 use bw_sim::{Command, RunState, SimError, SimHandle, StepMode};
 use crossbeam_channel::Receiver;
 
+use crate::journal::Origin;
 use crate::menu::{MenuAction, NativeMenu};
 use crate::scene_worker::SceneWorker;
 use crate::sweep::Sweep;
@@ -47,6 +48,8 @@ enum Pending {
     Stress,
     /// Replace the document with the nested-macro stress test.
     StressMacros,
+    /// Replace the document with the recovered work being offered.
+    Recover,
     /// Close the window.
     Quit,
 }
@@ -70,6 +73,14 @@ pub struct BitwerkApp {
     pub(crate) dirty: bool,
     /// Undo / redo timeline of the root circuit.
     pub history: crate::history::History,
+    /// Change counter of the document and log of recent changes.
+    pub journal: crate::journal::Journal,
+    /// Highest component number each macro body has reached (see `hier`).
+    pub(crate) body_ids: HashMap<MacroId, ComponentId>,
+    /// Safety copy of unsaved AI edits.
+    pub recovery: crate::recovery::Recovery,
+    /// AI sessions and the `bwerk` command.
+    pub control: crate::control::Control,
 
     // Engines / workers
     pub sim: SimHandle,
@@ -79,7 +90,7 @@ pub struct BitwerkApp {
     /// A full scene build is in flight; edits re-request it instead of
     /// patching the (stale) current scene.
     pub(crate) full_build_pending: bool,
-    gpu: Option<egui_wgpu::RenderState>,
+    pub(crate) gpu: Option<egui_wgpu::RenderState>,
     stress_rx: Option<Receiver<Result<Circuit, bw_core::CircuitError>>>,
     /// Name of the stress circuit being generated.
     stress_name: &'static str,
@@ -104,6 +115,8 @@ pub struct BitwerkApp {
     /// Schematic symbol style (View menu / palette). Runtime only: eframe's
     /// persistence is not enabled, so there is no settings store yet.
     pub style: SymbolStyle,
+    /// Component labels are drawn on the canvas (View menu / palette).
+    pub show_labels: bool,
     step_mode: StepMode,
     tick_rate: f64,
     confirm: Option<Pending>,
@@ -140,6 +153,8 @@ pub struct BitwerkApp {
     pub prop_drafts: crate::kind_props::Drafts,
     /// Push button / pulse input held down with the Interact tool.
     pub pressed: Option<crate::canvas::Pressed>,
+    /// The visual diff of a change on the canvas.
+    pub diff_view: crate::diff_view::DiffView,
 
     // Stats
     frame_times: VecDeque<f32>,
@@ -163,78 +178,22 @@ pub struct BitwerkApp {
 /// at least this far apart instead of spinning a core.
 const HIDDEN_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Gives egui's renderer the canvas pipelines.
+pub(crate) fn install_canvas_renderer(rs: &egui_wgpu::RenderState) {
+    let canvas = CanvasRenderer::new(&rs.device, rs.target_format, u32::from(MSAA_SAMPLES));
+    rs.renderer.write().callback_resources.insert(canvas);
+}
+
 impl BitwerkApp {
     #[allow(clippy::too_many_lines, reason = "start-up options, one after the other")]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let rs = cc.wgpu_render_state.as_ref().ok_or("bitwerk requires the wgpu (Metal) renderer")?;
-        let canvas = CanvasRenderer::new(&rs.device, rs.target_format, u32::from(MSAA_SAMPLES));
-        rs.renderer.write().callback_resources.insert(canvas);
-
-        let ctx = cc.egui_ctx.clone();
-        let sim = SimHandle::spawn(Box::new(move || ctx.request_repaint()))?;
-        let ctx = cc.egui_ctx.clone();
-        let scene_worker = SceneWorker::spawn(Box::new(move || ctx.request_repaint()))?;
+        install_canvas_renderer(rs);
         let menu = NativeMenu::install(&cc.egui_ctx);
-
-        let circuit = Arc::new(Circuit::new());
-        let mut app = Self {
-            history: crate::history::History::new(Arc::clone(&circuit)),
-            circuit,
-            revision: 0,
-            path: None,
-            name: "untitled".into(),
-            dirty: false,
-            sim,
-            scene_worker,
-            scene: Box::default(),
-            full_build_pending: false,
-            gpu: cc.wgpu_render_state.clone(),
-            stress_rx: None,
-            stress_name: "stress-test",
-            fit_on_next_scene: false,
-            initial_view: None,
-            camera: Camera::default(),
-            tool: Tool::Select,
-            gate_inputs: 2,
-            selection: None,
-            selected_segment: None,
-            wire_draft: None,
-            drag: None,
-            hover_net: None,
-            status: "Ready".into(),
-            style: SymbolStyle::Ansi,
-            step_mode: StepMode::HalfCycle,
-            tick_rate: 20.0,
-            confirm: None,
-            closing: false,
-            debug: DebugOpts::default(),
-            menu,
-            memory_window: None,
-            levels: Vec::new(),
-            multi: BTreeSet::new(),
-            box_select: None,
-            parts: crate::parts::PartsCentre::default(),
-            macro_draft: None,
-            macro_name_prompt: None,
-            ctx_target: None,
-            enter_path: Vec::new(),
-            fit_pending: false,
-            egui_ctx: cc.egui_ctx.clone(),
-            dw: crate::dwimport::DwState::default(),
-            dw_export: crate::dwexport::DwExportState::default(),
-            prop_drafts: crate::kind_props::Drafts::default(),
-            pressed: None,
-            frame_times: VecDeque::with_capacity(120),
-            frames_since_log: 0,
-            canvas_state: (DrawMode::All(0), None),
-            prepare_ms: 0.0,
-            symbols_drawn: false,
-            canvas_size: glam::Vec2::new(900.0, 650.0),
-            sweep: None,
-            frame_events: String::new(),
-            ui_ran: true,
-        };
+        let paths = crate::paths::Paths::from_env();
+        let mut app = Self::with(&cc.egui_ctx, cc.wgpu_render_state.clone(), menu, paths.as_ref())?;
         app.commit_full();
+        app.control.user_library = true;
         let args: Vec<String> = std::env::args().skip(1).collect();
         // `--tick-rate N`: simulation speed (ticks per second) at start-up,
         // e.g. to watch a large example run without touching the toolbar.
@@ -315,18 +274,108 @@ impl BitwerkApp {
         }
         // `--memory-window ID`: open the Memory Contents window of component
         // `ID` (automation / screenshots).
-        if let Some(id) = args.iter().position(|a| a == "--memory-window").and_then(|i| args.get(i + 1)) {
-            if let Ok(id) = id.parse::<u32>() {
-                crate::memwin::open(&mut app, ComponentId(id));
-            }
+        if let Some(id) = args.iter().position(|a| a == "--memory-window").and_then(|i| args.get(i + 1))
+            && let Ok(id) = id.parse::<u32>()
+        {
+            crate::memwin::open(&mut app, ComponentId(id));
+        }
+        // `--chat`: open the AI chat. `--external-control`: let other
+        // programs use `bwerk`, as the menu item does (scripts).
+        if args.iter().any(|a| a == "--chat") && !app.chat_is_open() {
+            app.toggle_chat(&cc.egui_ctx, false);
+        }
+        if args.iter().any(|a| a == "--external-control") {
+            app.allow_external(true);
         }
         // `--sweep` (with `--stress`): scripted, self-terminating measurement.
         if args.iter().any(|a| a == "--sweep") {
             let csv = args.iter().position(|a| a == "--sweep-csv").and_then(|i| args.get(i + 1)).map(PathBuf::from);
             app.debug.continuous_repaint = true;
             app.sweep = Some(Sweep::new(csv));
+        } else {
+            // Work a crashed bitwerk left behind is offered.
+            app.recovery.look_for_lost_work();
         }
         Ok(app)
+    }
+
+    /// An empty document with its worker threads. `gpu` and `menu` are
+    /// optional (tests have no window), and so are `paths`: without them
+    /// nothing is written outside the files the user chooses.
+    pub(crate) fn with(
+        ctx: &egui::Context,
+        gpu: Option<egui_wgpu::RenderState>,
+        menu: Option<NativeMenu>,
+        paths: Option<&crate::paths::Paths>,
+    ) -> std::io::Result<Self> {
+        let wake = ctx.clone();
+        let sim = SimHandle::spawn(Box::new(move || wake.request_repaint()))?;
+        let wake = ctx.clone();
+        let scene_worker = SceneWorker::spawn(Box::new(move || wake.request_repaint()))?;
+        let circuit = Arc::new(Circuit::new());
+        Ok(Self {
+            history: crate::history::History::new(Arc::clone(&circuit)),
+            journal: crate::journal::Journal::default(),
+            body_ids: HashMap::new(),
+            recovery: crate::recovery::Recovery::new(paths.map(crate::paths::Paths::recovery), ctx),
+            control: crate::control::Control::new(paths.map(crate::paths::Paths::data)),
+            circuit,
+            revision: 0,
+            path: None,
+            name: "untitled".into(),
+            dirty: false,
+            sim,
+            scene_worker,
+            scene: Box::default(),
+            full_build_pending: false,
+            gpu,
+            stress_rx: None,
+            stress_name: "stress-test",
+            fit_on_next_scene: false,
+            initial_view: None,
+            camera: Camera::default(),
+            tool: Tool::Select,
+            gate_inputs: 2,
+            selection: None,
+            selected_segment: None,
+            wire_draft: None,
+            drag: None,
+            hover_net: None,
+            status: "Ready".into(),
+            style: SymbolStyle::Ansi,
+            show_labels: true,
+            step_mode: StepMode::HalfCycle,
+            tick_rate: 20.0,
+            confirm: None,
+            closing: false,
+            debug: DebugOpts::default(),
+            menu,
+            memory_window: None,
+            levels: Vec::new(),
+            multi: BTreeSet::new(),
+            box_select: None,
+            parts: crate::parts::PartsCentre::default(),
+            macro_draft: None,
+            macro_name_prompt: None,
+            ctx_target: None,
+            enter_path: Vec::new(),
+            fit_pending: false,
+            egui_ctx: ctx.clone(),
+            dw: crate::dwimport::DwState::default(),
+            dw_export: crate::dwexport::DwExportState::default(),
+            prop_drafts: crate::kind_props::Drafts::default(),
+            pressed: None,
+            diff_view: crate::diff_view::DiffView::new(ctx),
+            frame_times: VecDeque::with_capacity(120),
+            frames_since_log: 0,
+            canvas_state: (DrawMode::All(0), None),
+            prepare_ms: 0.0,
+            symbols_drawn: false,
+            canvas_size: glam::Vec2::new(900.0, 650.0),
+            sweep: None,
+            frame_events: String::new(),
+            ui_ran: true,
+        })
     }
 
     /// Mutable access to the circuit (copy-on-write: only the scene worker
@@ -360,10 +409,10 @@ impl BitwerkApp {
     #[must_use]
     pub fn selected_ids(&self) -> Vec<ComponentId> {
         let mut v: Vec<ComponentId> = self.multi.iter().copied().collect();
-        if let Some(s) = self.selection {
-            if !self.multi.contains(&s) {
-                v.push(s);
-            }
+        if let Some(s) = self.selection
+            && !self.multi.contains(&s)
+        {
+            v.push(s);
         }
         v.sort_unstable();
         v
@@ -401,8 +450,10 @@ impl BitwerkApp {
         };
         let pins = plan.links.len();
         self.clear_selection();
-        self.history.name_next("Create macro");
-        match bw_core::run_macro_plan(&mut Target(self), plan, id) {
+        self.history_commit();
+        let made = bw_core::run_macro_plan(&mut Target(self), plan, id);
+        self.history_commit_named("Create macro", Origin::User);
+        match made {
             Ok(inst) => {
                 self.selection = Some(inst);
                 self.status = format!("Created macro '{name}' with {pins} pins (double-click it to open)");
@@ -434,12 +485,24 @@ impl BitwerkApp {
         }
     }
 
+    /// Shows or hides the component labels on the canvas.
+    pub fn set_show_labels(&mut self, show: bool) {
+        self.show_labels = show;
+        if let Some(m) = &self.menu {
+            m.sync_labels(show);
+        }
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
     pub(crate) fn replace_circuit(&mut self, circuit: Circuit, name: String, path: Option<PathBuf>) {
+        // First: commands of an AI that still arrive must not reach the new
+        // project.
+        self.control_close_workspace();
         self.drop_levels();
+        self.diff_view.close();
         self.pressed = None;
         if let Some(m) = &self.menu {
             m.sync_eval_mode(circuit.eval_mode());
@@ -448,6 +511,11 @@ impl BitwerkApp {
         self.macro_draft = None;
         self.circuit = Arc::new(circuit);
         self.history.reset(Arc::clone(&self.circuit), "Initial state");
+        self.body_ids.clear();
+        self.prop_drafts = crate::kind_props::Drafts::default();
+        self.journal.record(&Origin::User, format!("opened another project: '{name}'"));
+        // The old document was saved or given up by whoever got here.
+        self.recovery.clear();
         self.name = name;
         self.path = path;
         self.dirty = false;
@@ -460,12 +528,24 @@ impl BitwerkApp {
         self.fit_on_next_scene = true;
         self.sim.send(Command::Stop);
         self.commit_full();
+        self.control_project_opened();
     }
 
     // ---- actions -------------------------------------------------------
 
     fn action(&mut self, a: MenuAction, ctx: &egui::Context) {
         match a {
+            // The menu takes these keys before egui sees them. What has the
+            // keyboard gets them instead: a text field has its own undo, and
+            // in a terminal they belong to the program in it.
+            MenuAction::Undo | MenuAction::Redo | MenuAction::UpLevel if ctx.egui_wants_keyboard_input() => {
+                pass_key_on(a, ctx);
+            }
+            MenuAction::Run | MenuAction::Stop | MenuAction::Pause | MenuAction::Step
+                if ctx.egui_wants_keyboard_input() && !ctx.text_edit_focused() =>
+            {
+                pass_key_on(a, ctx);
+            }
             MenuAction::New => self.guarded(Pending::New),
             MenuAction::Open => self.guarded(Pending::Open),
             MenuAction::Save => self.save(false),
@@ -473,16 +553,17 @@ impl BitwerkApp {
             MenuAction::Quit => self.guarded(Pending::Quit),
             MenuAction::Run => self.sim.send(Command::Run),
             MenuAction::Stop => self.sim.send(Command::Stop),
-            // A focused text field keeps its own undo.
-            MenuAction::Undo if !ctx.egui_wants_keyboard_input() => self.undo(),
-            MenuAction::Redo if !ctx.egui_wants_keyboard_input() => self.redo(),
-            MenuAction::Undo | MenuAction::Redo => {}
+            MenuAction::Undo => self.undo(),
+            MenuAction::Redo => self.redo(),
             MenuAction::ToggleHistory => self.history.open = !self.history.open,
-            MenuAction::Pause => self.sim.send(Command::Pause),
+            MenuAction::Pause => self.toggle_pause(),
             MenuAction::Step => self.sim.send(Command::Step(self.step_mode)),
             MenuAction::StressTest => self.guarded(Pending::Stress),
             MenuAction::ToggleContinuousRepaint => self.debug.continuous_repaint = !self.debug.continuous_repaint,
             MenuAction::Style(style) => self.set_style(style),
+            MenuAction::ToggleLabels => self.set_show_labels(!self.show_labels),
+            MenuAction::ToggleChat => self.toggle_chat(ctx, true),
+            MenuAction::ToggleExternal => self.allow_external(!self.control.external()),
             MenuAction::CreateMacro => self.prompt_macro_name(),
             MenuAction::NewMacro => self.new_macro(),
             MenuAction::EditMacro => {
@@ -499,6 +580,25 @@ impl BitwerkApp {
             MenuAction::ExportDw => self.export_dw_dialog(),
             MenuAction::EvalMode(mode) => self.set_eval_mode(mode),
         }
+    }
+
+    /// Turns external control on or off and says what that means.
+    fn allow_external(&mut self, on: bool) {
+        self.status = match self.set_external_control(on) {
+            Ok(()) if on => "External control is on: your other programs can use `bwerk` with this project".into(),
+            Ok(()) => "External control is off".into(),
+            Err(e) => e,
+        };
+        if let Some(m) = &self.menu {
+            m.sync_external(self.control.external());
+        }
+    }
+
+    /// Pause / resume: the opposite of the state the user sees, so that a
+    /// change still on its way to the simulator is not toggled back.
+    fn toggle_pause(&mut self) {
+        let paused = self.sim.snapshot().state == RunState::Paused;
+        self.sim.send(Command::SetPaused(!paused));
     }
 
     /// Asks for a name, then creates a macro from the selection.
@@ -535,8 +635,31 @@ impl BitwerkApp {
         }
     }
 
+    /// Replaces the document with the recovered work on offer (after the
+    /// unsaved-changes question).
+    pub(crate) fn request_recover(&mut self) {
+        self.guarded(Pending::Recover);
+    }
+
+    /// As if the user closed the window.
+    #[cfg(all(test, unix))]
+    pub(crate) fn guarded_quit(&mut self) {
+        self.guarded(Pending::Quit);
+    }
+
+    /// Is the question about unsaved changes or the working AI open?
+    #[cfg(all(test, unix))]
+    pub(crate) fn asks_before_closing(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    /// Does replacing or closing the document need the user's agreement?
+    fn must_ask(&self) -> bool {
+        self.dirty || self.ai_is_working()
+    }
+
     fn guarded(&mut self, p: Pending) {
-        if self.dirty {
+        if self.must_ask() {
             self.confirm = Some(p);
         } else {
             self.run_pending(p);
@@ -545,15 +668,12 @@ impl BitwerkApp {
 
     fn run_pending(&mut self, p: Pending) {
         match p {
-            Pending::New => {
-                self.replace_circuit(Circuit::new(), "untitled".into(), None);
-                self.camera = Camera::default();
-                self.fit_on_next_scene = false;
-            }
+            Pending::New => self.new_project(),
             Pending::Open => self.open(),
             Pending::ImportDw(None) => self.import_dw_dialog(),
             Pending::ImportDw(Some(path)) => self.import_dw_path(&path),
             Pending::OpenPath(path) => self.open_path(path),
+            Pending::Recover => self.recover_offered(),
             Pending::Stress => self.spawn_stress(&self.egui_ctx.clone()),
             Pending::StressMacros => self.spawn_stress_macros(&self.egui_ctx.clone()),
             Pending::Quit => {
@@ -563,15 +683,22 @@ impl BitwerkApp {
         }
     }
 
+    /// Starts over with an empty document.
+    pub(crate) fn new_project(&mut self) {
+        self.replace_circuit(Circuit::new(), "untitled".into(), None);
+        self.camera = Camera::default();
+        self.fit_on_next_scene = false;
+    }
+
     fn open(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Open circuit")
-            .add_filter("bitwerk project", &[PROJECT_EXT])
-            .add_filter("Digital Works circuit (legacy)", &["dwm"])
-            .pick_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Open circuit")
+                .add_filter("bitwerk project", &[PROJECT_EXT])
+                .add_filter("Digital Works circuit (legacy)", &["dwm"])
+                .pick_file()
         };
+        let Some(path) = self.control.while_blocked(dialog) else { return };
         if is_dwm_path(&path) {
             self.import_dw_path(&path);
         } else {
@@ -586,32 +713,35 @@ impl BitwerkApp {
             return;
         }
         match bw_io::load_from_path(&path) {
-            Ok(p) => {
-                let name = if p.name.is_empty() { file_stem(&path) } else { p.name };
-                self.status = format!("Opened {}", path.display());
-                self.replace_circuit(p.circuit, name, Some(path));
-            }
+            Ok(p) => self.show_project(p, path),
             Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
         }
+    }
+
+    /// Puts a project that was read from `path` in place of the open one.
+    pub(crate) fn show_project(&mut self, p: bw_io::Project, path: PathBuf) {
+        let name = if p.name.is_empty() { file_stem(&path) } else { p.name };
+        self.status = format!("Opened {}", path.display());
+        self.replace_circuit(p.circuit, name, Some(path));
     }
 
     /// Save (to the document's file, else as Save As…) or Save As…,
     /// which also offers the Digital Works format: choosing `.dwm` exports
     /// a lossy copy and leaves the document (its file, its unsaved state)
     /// as it was.
-    fn save(&mut self, save_as: bool) {
+    pub(crate) fn save(&mut self, save_as: bool) {
         let path = if let (Some(p), false) = (&self.path, save_as) {
             p.clone()
         } else {
-            let Some(mut p) = rfd::FileDialog::new()
-                .set_title("Save circuit")
-                .add_filter("bitwerk project", &[PROJECT_EXT])
-                .add_filter("Digital Works 3.0.5 (.dwm, lossy export)", &[crate::dwexport::DWM_EXT])
-                .set_file_name(format!("{}.{PROJECT_EXT}", self.name))
-                .save_file()
-            else {
-                return;
+            let dialog = || {
+                rfd::FileDialog::new()
+                    .set_title("Save circuit")
+                    .add_filter("bitwerk project", &[PROJECT_EXT])
+                    .add_filter("Digital Works 3.0.5 (.dwm, lossy export)", &[crate::dwexport::DWM_EXT])
+                    .set_file_name(format!("{}.{PROJECT_EXT}", self.name))
+                    .save_file()
             };
+            let Some(mut p) = self.control.while_blocked(dialog) else { return };
             if crate::dwexport::is_dwm(&p) {
                 self.export_dw_path(&p);
                 return;
@@ -621,16 +751,35 @@ impl BitwerkApp {
             }
             p
         };
-        let project = bw_io::Project { name: self.name.clone(), circuit: (*self.circuit).clone() };
-        match bw_io::save_to_path(&project, &path) {
-            Ok(()) => {
-                self.status = format!("Saved {}", path.display());
-                self.name = file_stem(&path);
-                self.path = Some(path);
-                self.dirty = false;
-            }
-            Err(e) => self.status = format!("Could not save: {e}"),
+        if let Err(e) = self.save_to(path) {
+            self.status = e;
         }
+    }
+
+    /// Writes the document to `path`, which is its file from now on.
+    ///
+    /// # Errors
+    /// Nothing was written; the text says why.
+    pub(crate) fn save_to(&mut self, path: PathBuf) -> Result<(), String> {
+        let project = bw_io::Project { name: self.name.clone(), circuit: (*self.circuit).clone() };
+        bw_io::save_to_path(&project, &path).map_err(|e| format!("Could not save: {e}"))?;
+        self.status = format!("Saved {}", path.display());
+        self.name = file_stem(&path);
+        self.dirty = false;
+        self.recovery.clear();
+        self.control_saved(&path);
+        self.path = Some(path);
+        Ok(())
+    }
+
+    /// Simulation ticks per second while running.
+    pub(crate) const fn tick_rate(&self) -> f64 {
+        self.tick_rate
+    }
+
+    /// Changes the number in the toolbar; the caller tells the simulator.
+    pub(crate) const fn set_tick_rate(&mut self, rate: f64) {
+        self.tick_rate = rate.clamp(0.1, bw_sim::engine::MAX_TICK_RATE);
     }
 
     fn spawn_stress(&mut self, ctx: &egui::Context) {
@@ -667,22 +816,19 @@ impl BitwerkApp {
     }
 
     fn poll_workers(&mut self) {
-        if let Some(rx) = &self.stress_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.stress_rx = None;
-                match res {
-                    Ok(c) => {
-                        self.event("circuit-arrived");
-                        self.status = format!(
-                            "Stress test: {} components, {} wire segments",
-                            c.component_count(),
-                            c.segment_count()
-                        );
-                        self.replace_circuit(c, self.stress_name.into(), None);
-                        self.dirty = true;
-                    }
-                    Err(e) => self.status = format!("Stress test failed: {e}"),
+        if let Some(rx) = &self.stress_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.stress_rx = None;
+            match res {
+                Ok(c) => {
+                    self.event("circuit-arrived");
+                    self.status =
+                        format!("Stress test: {} components, {} wire segments", c.component_count(), c.segment_count());
+                    self.replace_circuit(c, self.stress_name.into(), None);
+                    self.dirty = true;
                 }
+                Err(e) => self.status = format!("Stress test failed: {e}"),
             }
         }
         let built: Vec<Box<Scene>> = self.scene_worker.poll().collect();
@@ -748,10 +894,31 @@ impl BitwerkApp {
         }
     }
 
+    /// Opens the AI chat; says so when something waits there.
+    fn chat_button(&mut self, ui: &mut egui::Ui) {
+        use crate::chat::Attention;
+        let mod_name = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let mut open = self.chat_is_open();
+        let (text, tip) = match self.chat_attention() {
+            Some(Attention::Permission) => ("AI Chat (!)", "The AI waits for your permission"),
+            Some(Attention::Question) => ("AI Chat (?)", "The AI needs an answer"),
+            Some(Attention::News) => ("AI Chat (new)", "The AI wrote something"),
+            None => ("AI Chat", "Build and change the circuit with an AI"),
+        };
+        let mut label = egui::RichText::new(text);
+        if text != "AI Chat" {
+            label = label.color(ui.visuals().warn_fg_color);
+        }
+        if ui.toggle_value(&mut open, label).on_hover_text(format!("{tip} ({mod_name}+L)")).clicked() {
+            self.toggle_chat(&ui.ctx().clone(), false);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, snap: &bw_sim::Snapshot) {
         ui.horizontal(|ui| {
             self.undo_redo_buttons(ui);
             ui.toggle_value(&mut self.history.open, "History").on_hover_text("Steps taken, with a snapshot of each");
+            self.chat_button(ui);
             ui.separator();
             if ui.button("Run").on_hover_text("Run (F9)").clicked() {
                 self.sim.send(Command::Run);
@@ -760,7 +927,7 @@ impl BitwerkApp {
                 self.sim.send(Command::Stop);
             }
             if ui.button("Pause").on_hover_text("Pause / resume (F11)").clicked() {
-                self.sim.send(Command::Pause);
+                self.toggle_pause();
             }
             if ui.button("Step").on_hover_text("Step (F12)").clicked() {
                 self.sim.send(Command::Step(self.step_mode));
@@ -836,6 +1003,11 @@ impl BitwerkApp {
                 if ui.button("Stress 100k").clicked() {
                     self.guarded(Pending::Stress);
                 }
+                let mut external = self.control.external();
+                let tip = "Other programs of yours can use the `bwerk` command with this project";
+                if ui.checkbox(&mut external, "External control").on_hover_text(tip).changed() {
+                    self.allow_external(external);
+                }
             }
         });
     }
@@ -867,16 +1039,20 @@ impl BitwerkApp {
                 self.set_style(style);
             }
         });
+        let mut labels = self.show_labels;
+        if ui.checkbox(&mut labels, "Show labels").on_hover_text("Names of the components (U1, CLK…)").changed() {
+            self.set_show_labels(labels);
+        }
         ui.horizontal(|ui| {
             ui.label("Gate inputs");
             ui.add(
                 egui::DragValue::new(&mut self.gate_inputs).range(bw_core::MIN_GATE_INPUTS..=bw_core::MAX_GATE_INPUTS),
             );
         });
-        if let Tool::Place(ComponentKind::Gate { op, inputs }) = self.tool {
-            if inputs != self.gate_inputs {
-                self.tool = Tool::Place(ComponentKind::Gate { op, inputs: self.gate_inputs });
-            }
+        if let Tool::Place(ComponentKind::Gate { op, inputs }) = self.tool
+            && inputs != self.gate_inputs
+        {
+            self.tool = Tool::Place(ComponentKind::Gate { op, inputs: self.gate_inputs });
         }
         let gates: Vec<ComponentKind> = GateOp::ALL
             .iter()
@@ -992,6 +1168,7 @@ impl BitwerkApp {
     #[allow(clippy::too_many_lines, reason = "one editor per component kind")]
     fn properties(&mut self, ui: &mut egui::Ui) {
         ui.heading("Properties");
+        crate::labels::settle_draft(self);
         if let Some(seg) = self.selected_segment {
             self.segment_properties(ui, seg);
             return;
@@ -1035,6 +1212,7 @@ impl BitwerkApp {
             return;
         };
         ui.label(format!("{} #{}", comp.kind.label(), id.0));
+        crate::labels::editor(self, ui, id);
         ui.label(format!("position ({}, {})", comp.pos.x, comp.pos.y));
         ui.label(format!("rotation {:?}", comp.rotation));
         let mut kind = comp.kind;
@@ -1132,19 +1310,13 @@ impl BitwerkApp {
             k => crate::kind_props::kind_editor(self, ui, id, k),
         }
         if kind != comp.kind {
-            let same_mode = matches!((kind, comp.kind),
-                (ComponentKind::Switch { mode: a, .. }, ComponentKind::Switch { mode: b, .. }) if a == b);
-            let res = if let (ComponentKind::Switch { on, .. }, true) = (kind, self.levels.is_empty() && same_mode) {
-                // Toggling a switch changes no geometry: the simulator updates
-                // its copy and the level arrives with the next snapshot.
-                let r = self.circuit_mut().set_kind(id, kind);
-                if r.is_ok() {
-                    self.sim.send(Command::SetSwitch(id, on));
-                    self.mark_dirty();
+            let res = match (kind, comp.kind) {
+                (ComponentKind::Switch { on, mode }, ComponentKind::Switch { mode: old, .. })
+                    if mode == old && self.levels.is_empty() =>
+                {
+                    self.toggle_root_switch(id, on, mode)
                 }
-                r
-            } else {
-                self.apply_edit(Edit::SetKind(id, kind)).map(|_| ())
+                _ => self.apply_edit(Edit::SetKind(id, kind)).map(|_| ()),
             };
             if res.is_err() {
                 self.status = "Disconnect the wires before changing the pins of this component".into();
@@ -1174,8 +1346,7 @@ impl BitwerkApp {
         let net = match drivers.as_slice() {
             [] => "net: no driver (floating)".to_string(),
             [d] => {
-                let label = self.shown().component(d.component).map_or("?", |c| c.kind.label());
-                format!("net driven by {label} #{}", d.component.0)
+                format!("net driven by {}", crate::journal::component_name(self.shown(), d.component))
             }
             many => format!("net: bus of {} tri-state drivers", many.len()),
         };
@@ -1368,8 +1539,36 @@ impl BitwerkApp {
         painter.galley(pos, galley, egui::Color32::WHITE);
     }
 
+    /// Keys that also work while the user writes in a text field. With the
+    /// native menu they come in as menu accelerators instead.
+    fn handle_global_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        // Everything belongs to the program in a terminal that has the
+        // keyboard.
+        if self.menu.is_some() || (ctx.egui_wants_keyboard_input() && !ctx.text_edit_focused()) {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L)) {
+            self.toggle_chat(ctx, true);
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(Key::F9) {
+            self.sim.send(Command::Run);
+        }
+        if pressed(Key::F10) {
+            self.sim.send(Command::Stop);
+        }
+        if pressed(Key::F11) {
+            self.toggle_pause();
+        }
+        if pressed(Key::F12) {
+            self.sim.send(Command::Step(self.step_mode));
+        }
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        self.handle_global_keys(ctx);
+        if ctx.egui_wants_keyboard_input() || crate::diff_view::escape(self, ctx) {
             return;
         }
         // Undo / redo: Cmd+Z / Cmd+Shift+Z on macOS, Ctrl+Z / Ctrl+Shift+Z
@@ -1388,15 +1587,11 @@ impl BitwerkApp {
                 self.undo();
             }
         }
-        let (del, esc, rot, f9, f10, f11, f12) = ctx.input(|i| {
+        let (del, esc, rot) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::R),
-                i.key_pressed(egui::Key::F9),
-                i.key_pressed(egui::Key::F10),
-                i.key_pressed(egui::Key::F11),
-                i.key_pressed(egui::Key::F12),
             )
         });
         // Wire tool: '/' or Space flips the L of the leg being drawn.
@@ -1425,21 +1620,6 @@ impl BitwerkApp {
         }
         if rot {
             self.rotate_selected();
-        }
-        // With the native menu these come in as menu accelerators instead.
-        if self.menu.is_none() {
-            if f9 {
-                self.sim.send(Command::Run);
-            }
-            if f10 {
-                self.sim.send(Command::Stop);
-            }
-            if f11 {
-                self.sim.send(Command::Pause);
-            }
-            if f12 {
-                self.sim.send(Command::Step(self.step_mode));
-            }
         }
     }
 
@@ -1515,15 +1695,28 @@ impl BitwerkApp {
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(p) = self.confirm.clone() else { return };
+        let (working, dirty) = (self.ai_is_working(), self.dirty);
+        if !working && !dirty {
+            // The AI has finished, or the document was saved meanwhile.
+            self.confirm = None;
+            return self.run_pending(p);
+        }
         let mut close = false;
-        egui::Window::new("Unsaved changes")
+        let title = if dirty { "Unsaved changes" } else { "The AI is still working" };
+        egui::Window::new(title)
+            .id(egui::Id::unique("confirm"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label("The current circuit has unsaved changes. Discard them?");
+                if working {
+                    ui.label("The AI is still working. It will be stopped.");
+                }
+                if dirty {
+                    ui.label("The current circuit has unsaved changes. Discard them?");
+                }
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if dirty && ui.button("Save").clicked() {
                         // Only goes on when the save succeeded (not cancelled, no error).
                         self.save(false);
                         if !self.dirty {
@@ -1531,7 +1724,7 @@ impl BitwerkApp {
                             self.run_pending(p.clone());
                         }
                     }
-                    if ui.button("Discard").clicked() {
+                    if ui.button(if dirty { "Discard" } else { "Stop and continue" }).clicked() {
                         close = true;
                         // Still unsaved until the action really replaces the
                         // document (a cancelled file dialog leaves it as it was).
@@ -1546,6 +1739,26 @@ impl BitwerkApp {
             self.confirm = None;
         }
     }
+}
+
+/// Gives the key of a menu item to the widget that has the keyboard.
+fn pass_key_on(action: MenuAction, ctx: &egui::Context) {
+    use egui::{Key, Modifiers};
+    let (key, modifiers) = match action {
+        MenuAction::Undo => (Key::Z, Modifiers::COMMAND),
+        MenuAction::Redo => (Key::Z, Modifiers::COMMAND | Modifiers::SHIFT),
+        MenuAction::UpLevel => (Key::ArrowUp, Modifiers::COMMAND),
+        MenuAction::Run => (Key::F9, Modifiers::NONE),
+        MenuAction::Stop => (Key::F10, Modifiers::NONE),
+        MenuAction::Pause => (Key::F11, Modifiers::NONE),
+        MenuAction::Step => (Key::F12, Modifiers::NONE),
+        _ => return,
+    };
+    ctx.input_mut(|i| {
+        for pressed in [true, false] {
+            i.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+    });
 }
 
 /// Same palette entry (gates by operation, flip-flops and memories by
@@ -1645,8 +1858,9 @@ impl eframe::App for BitwerkApp {
             }
             self.sweep = Some(sweep);
         }
-        // Closing the window with unsaved changes asks first.
-        if self.dirty && !self.closing && ctx.input(|i| i.viewport().close_requested()) {
+        // Closing the window with unsaved changes, or while an AI works, asks
+        // first.
+        if self.must_ask() && !self.closing && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Pending::Quit);
         }
@@ -1657,6 +1871,12 @@ impl eframe::App for BitwerkApp {
         self.poll_workers();
         self.poll_dw();
         self.poll_dw_export();
+        // Menu actions are steps of their own. From here on the history and
+        // the change log are complete, also while `ui` does not run (hidden
+        // window), so requests of AI sessions come next.
+        self.history_commit();
+        self.control_tick();
+        self.recovery_tick();
         // Repaint on demand: input, simulator snapshots and finished workers
         // request repaints themselves; only keep going while the scene is
         // still streaming to the GPU (or when measuring).
@@ -1689,6 +1909,7 @@ impl eframe::App for BitwerkApp {
         egui::Panel::left("palette").resizable(false).default_size(170.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.palette(ui));
         });
+        self.chat_panel(ui);
         egui::Panel::right("properties").resizable(true).default_size(250.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.properties(ui));
         });
@@ -1710,6 +1931,9 @@ impl eframe::App for BitwerkApp {
         crate::dwexport::show_report(self, &ctx);
         self.handle_dropped_files(&ctx);
         crate::dwimport::drop_hint(&ctx);
+        crate::recovery::offer_dialog(self, &ctx);
+        self.undo_choice_window(&ctx);
+        self.link_window(&ctx);
         self.confirm_dialog(&ctx);
         self.macro_name_dialog(&ctx);
         // Everything edited in this pass is one undoable action.
@@ -1718,5 +1942,18 @@ impl eframe::App for BitwerkApp {
             sweep.end_frame(self);
             self.sweep = Some(sweep);
         }
+    }
+
+    /// Called once when the app ends, however it was closed.
+    fn on_exit(&mut self) {
+        self.history_commit();
+        // Before the recovery copy is settled, so that no AI session can
+        // change the circuit afterwards.
+        self.control_finish();
+        // Without unsaved changes, or when the user chose to drop them, the
+        // copy has done its job. Any other end (the system shutting down)
+        // keeps it for the next start.
+        let settled = !self.dirty || self.closing;
+        self.recovery_finish(settled);
     }
 }

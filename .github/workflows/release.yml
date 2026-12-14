@@ -129,7 +129,7 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       - name: Build
-        run: cargo build --release --locked -p bw-app --bin bitwerk --target ${{ matrix.target }}
+        run: cargo build --release --locked -p bw-app -p bw-cli --bin bitwerk --bin bwerk --target ${{ matrix.target }}
       - name: Package
         shell: bash
         env:
@@ -138,9 +138,9 @@ jobs:
           name="bitwerk-$TAG-${{ matrix.target }}"
           mkdir -p "dist/$name"
           if [ "${{ matrix.name }}" = windows ]; then
-            cp "target/${{ matrix.target }}/release/bitwerk.exe" "dist/$name/"
+            cp "target/${{ matrix.target }}/release/bitwerk.exe" "target/${{ matrix.target }}/release/bwerk.exe" "dist/$name/"
           else
-            cp "target/${{ matrix.target }}/release/bitwerk" "dist/$name/"
+            cp "target/${{ matrix.target }}/release/bitwerk" "target/${{ matrix.target }}/release/bwerk" "dist/$name/"
           fi
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp -r examples "dist/$name/"

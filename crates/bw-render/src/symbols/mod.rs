@@ -1524,10 +1524,10 @@ impl Symbol {
         for s in &self.shapes {
             let from = out.len();
             let pin = (u32::from(s.pin) << 8) | (u32::from(s.extra) << 16);
-            if let Some(role) = s.fill {
-                if s.closed {
-                    tess::fill(&s.points, tess::attr(role, Width::None, s.layer) | pin, &mut out);
-                }
+            if let Some(role) = s.fill
+                && s.closed
+            {
+                tess::fill(&s.points, tess::attr(role, Width::None, s.layer) | pin, &mut out);
             }
             if let Some((role, width)) = s.stroke {
                 let at = out.len();

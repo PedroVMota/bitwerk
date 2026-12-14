@@ -214,14 +214,13 @@ pub fn editor(app: &mut BitwerkApp, ui: &mut egui::Ui, id: MacroId) {
             ui.add(egui::TextEdit::singleline(&mut draft.doc_link).hint_text("local .pdf / .html / .txt / .md"));
         });
         let link = entry.def.doc_link.clone();
-        if let Some(link) = link {
-            if ui
+        if let Some(link) = link
+            && ui
                 .button("Open datasheet file")
                 .on_hover_text("Opens the local file with the system viewer (pdf, html, htm, txt, md only)")
                 .clicked()
-            {
-                open_datasheet(app, &link);
-            }
+        {
+            open_datasheet(app, &link);
         }
     });
     let changed = dirty(&draft, &entry);

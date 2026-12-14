@@ -1,0 +1,22 @@
+[package]
+name = "bw-agent"
+description = "AI command-line tools behind one common interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bw-proto.workspace = true
+bw-term.workspace = true
+crossbeam-channel.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bw-ipc.workspace = true
