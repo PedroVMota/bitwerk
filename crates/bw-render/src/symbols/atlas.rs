@@ -167,7 +167,7 @@ mod tests {
         for kind in SymbolKind::all() {
             for style in SymbolStyle::ALL {
                 let r = a.range(kind, style).unwrap_or_else(|| panic!("{kind:?} {style:?} has no mesh"));
-                assert!(r.count > 0 && r.count % 3 == 0, "{kind:?} {style:?} {r:?}");
+                assert!(r.count > 0 && r.count.is_multiple_of(3), "{kind:?} {style:?} {r:?}");
                 assert!(r.start + r.count <= n);
                 assert!(r.count < (1 << LOCAL_BITS), "mesh too large for the vertex-index packing");
             }

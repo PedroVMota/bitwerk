@@ -40,7 +40,7 @@ pub struct DwExportState {
 }
 
 /// What to export.
-enum Job {
+pub(crate) enum Job {
     Circuit { circuit: Arc<Circuit>, name: String },
     Macro { table: MacroTable, id: MacroId },
 }
@@ -50,7 +50,7 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Builds, checks and atomically writes one export (worker thread or CLI).
-fn run(job: &Job, path: &Path) -> Result<ExportReport, String> {
+pub(crate) fn run(job: &Job, path: &Path) -> Result<ExportReport, String> {
     let name = file_name(path);
     let (bytes, report) = match job {
         Job::Circuit { circuit, name: n } => bw_io::dwm::export_circuit(circuit, n, &name),
@@ -75,40 +75,44 @@ pub fn is_dwm(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case(DWM_EXT))
 }
 
+/// The open project (its root circuit), to be exported.
+pub(crate) fn circuit_job(app: &BitwerkApp) -> Job {
+    Job::Circuit { circuit: Arc::clone(&app.circuit), name: app.name.clone() }
+}
+
 impl BitwerkApp {
     /// File → Export as Digital Works…: asks for a `.dwm` file.
     pub fn export_dw_dialog(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export as Digital Works 3.0.5 circuit")
-            .add_filter("Digital Works 3.0.5 (.dwm)", &[DWM_EXT])
-            .set_file_name(format!("{}.{DWM_EXT}", self.name))
-            .save_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Export as Digital Works 3.0.5 circuit")
+                .add_filter("Digital Works 3.0.5 (.dwm)", &[DWM_EXT])
+                .set_file_name(format!("{}.{DWM_EXT}", self.name))
+                .save_file()
         };
+        let Some(path) = self.control.while_blocked(dialog) else { return };
         self.export_dw_path(&with_dwm_ext(path));
     }
 
     /// Exports the project (root circuit) to `path` in the background.
     pub fn export_dw_path(&mut self, path: &Path) {
-        let job = Job::Circuit { circuit: Arc::clone(&self.circuit), name: self.name.clone() };
-        self.spawn_export(job, path);
+        self.spawn_export(circuit_job(self), path);
     }
 
     /// Macro properties → Export as Digital Works macro…
     pub fn export_dw_macro(&mut self, id: MacroId) {
         let name = self.circuit.macros().def(id).map_or_else(|| "macro".into(), |d| d.name.clone());
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export macro as Digital Works 3.0.5 macro")
-            .add_filter("Digital Works 3.0.5 macro (.dwm)", &[DWM_EXT])
-            .set_file_name(format!(
-                "{}.{DWM_EXT}",
-                bw_io::library::sanitize_name(&name).unwrap_or_else(|| "macro".into())
-            ))
-            .save_file()
-        else {
-            return;
+        let dialog = || {
+            rfd::FileDialog::new()
+                .set_title("Export macro as Digital Works 3.0.5 macro")
+                .add_filter("Digital Works 3.0.5 macro (.dwm)", &[DWM_EXT])
+                .set_file_name(format!(
+                    "{}.{DWM_EXT}",
+                    bw_io::library::sanitize_name(&name).unwrap_or_else(|| "macro".into())
+                ))
+                .save_file()
         };
+        let Some(path) = self.control.while_blocked(dialog) else { return };
         let job = Job::Macro { table: self.circuit.macros().clone(), id };
         self.spawn_export(job, &with_dwm_ext(path));
     }
@@ -237,10 +241,10 @@ pub fn show_report(app: &mut BitwerkApp, ctx: &egui::Context) {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if let Ok(r) = report {
-                    if ui.button("Copy as text").clicked() {
-                        ui.ctx().copy_text(r.to_text());
-                    }
+                if let Ok(r) = report
+                    && ui.button("Copy as text").clicked()
+                {
+                    ui.ctx().copy_text(r.to_text());
                 }
                 if ui.button("Close").clicked() {
                     close = true;

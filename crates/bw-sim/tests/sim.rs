@@ -13,6 +13,7 @@ use bw_core::{
     Circuit, ComponentId, ComponentKind, Edit, FfTrigger, FlipFlopType, GateOp, GridPos, MemoryType, PinRef, Rotation,
     SegmentId, WireEnd,
 };
+use bw_sim::engine::MAX_STEP_TICKS;
 use bw_sim::logic::{L0, L1, X, Z};
 use bw_sim::{Command, Netlist, RunState, SimError, SimHandle, SimState, StepMode};
 
@@ -839,6 +840,222 @@ fn edits_keep_sequential_state_and_stop_resets_it() {
     let s = wait_for(&h, |s| s.generation > g && s.state == RunState::Stopped);
     assert_eq!(s.level(q_net(&s).unwrap()), L0);
     assert_eq!(h.memory_view().unwrap().words[2], 9);
+}
+
+/// Sends a command and waits until it has taken full effect.
+fn submit(h: &SimHandle, cmd: Command) -> Arc<bw_sim::Snapshot> {
+    let seq = h.submit(cmd);
+    wait_for(h, |s| s.processed >= seq)
+}
+
+fn apply_all(c: &mut Circuit, edits: &[Edit]) {
+    for e in edits {
+        c.apply(e).unwrap();
+    }
+}
+
+/// The simulator's replayed copy numbers components and nets like `c`.
+fn assert_in_step(s: &bw_sim::Snapshot, c: &Circuit) {
+    let map = Netlist::compile(c).unwrap().view_map(&[]).unwrap();
+    assert_eq!((&s.net_map.start, &s.net_map.pins), (&map.start, &map.pins));
+}
+
+/// A batch recompiles once (not at all for labels and moves) and leaves the
+/// simulator with the same circuit as the sender, also after an undo that
+/// kept the component numbers going.
+#[test]
+fn edit_batches_recompile_once_and_replay_identically() {
+    let (mut c, a, b, g) = two_input(GateOp::And);
+    let snapshot = c.clone();
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    let before = submit(&h, Command::Load { circuit: Arc::new(c.clone()), revision: 1 }).compile_id;
+    let led = || Edit::AddComponent { kind: ComponentKind::Led, pos: GridPos::new(30, 0), rotation: Rotation::R0 };
+    let build = |id: u32| {
+        vec![
+            led(),
+            Edit::SetLabel(ComponentId(id), Some("OUT".into())),
+            Edit::AddWire { from: WireEnd::Pin(pin(g, 2)), to: WireEnd::Pin(pin(ComponentId(id), 0)), via: vec![] },
+            Edit::SetLabel(a, Some("A".into())),
+            led(),
+        ]
+    };
+    let edits = build(4);
+    apply_all(&mut c, &edits);
+    let s = submit(&h, Command::EditBatch { edits, revision: 2 });
+    assert_eq!((s.revision, s.compile_id), (2, before + 1));
+    assert_in_step(&s, &c);
+    // Labels and geometry only: no recompilation.
+    let edits = vec![Edit::SetLabel(b, Some("B".into())), Edit::MoveComponent(b, GridPos::new(-20, 5))];
+    apply_all(&mut c, &edits);
+    let s = submit(&h, Command::EditBatch { edits, revision: 3 });
+    assert_eq!((s.revision, s.compile_id), (3, before + 1));
+    // Undo to the start, keeping the numbers: the next part is #6, not #4.
+    let next = c.next_id();
+    c = snapshot;
+    c.reserve_ids(next);
+    submit(&h, Command::Load { circuit: Arc::new(c.clone()), revision: 4 });
+    let edits = build(6);
+    apply_all(&mut c, &edits);
+    let s = submit(&h, Command::EditBatch { edits, revision: 5 });
+    assert_eq!(c.find_label("OUT"), Some(ComponentId(6)));
+    assert_in_step(&s, &c);
+}
+
+/// Memory edits next to structural ones in the same batch are not undone by
+/// carrying the running contents over to the new compilation.
+#[test]
+fn memory_edits_survive_the_recompilation_of_their_batch() {
+    let mut c = Circuit::new();
+    let mem = ComponentKind::Memory { ty: MemoryType::Ram, addr_bits: 4, data_bits: 4 };
+    let (r1, r2) = (add(&mut c, mem), add(&mut c, mem));
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    submit(&h, Command::Load { circuit: Arc::new(c), revision: 1 });
+    let led = || Edit::AddComponent { kind: ComponentKind::Led, pos: GridPos::default(), rotation: Rotation::R0 };
+    let edits = vec![
+        Edit::SetMemoryWord { id: r1, addr: 1, value: 5 },
+        led(),
+        Edit::SetMemoryWord { id: r1, addr: 2, value: 9 },
+        Edit::SetMemory { id: r2, words: Arc::from(vec![7u16; 16]) },
+    ];
+    submit(&h, Command::EditBatch { edits, revision: 2 });
+    for (id, expect) in [(r1, vec![0, 5, 9, 0]), (r2, vec![7; 4])] {
+        h.send(Command::WatchMemory(Some(id)));
+        let start = Instant::now();
+        while h.memory_view().is_none_or(|v| v.id != id) {
+            assert!(start.elapsed() < Duration::from_secs(5), "memory view not published");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(h.memory_view().unwrap().words[..4], expect[..]);
+    }
+}
+
+/// A snapshot that acknowledges a command shows its effect.
+#[test]
+fn acknowledged_commands_have_taken_effect() {
+    let (c, a, b, g) = two_input(GateOp::And);
+    let gi = Netlist::compile(&c).unwrap().output_net(g, 0).unwrap() as usize;
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    assert_eq!(h.snapshot().processed, 0);
+    // A superseded load is acknowledged with the one that replaces it.
+    let first = h.submit(Command::Load { circuit: Arc::new(Circuit::new()), revision: 1 });
+    let s = submit(&h, Command::Load { circuit: Arc::new(c), revision: 2 });
+    assert_eq!((first, s.processed, s.revision), (1, 2, 2));
+    h.send(Command::SetSwitch(a, true)); // `send` takes a number too
+    for on in [true, false, true] {
+        let s = submit(&h, Command::SetSwitch(b, on));
+        assert_eq!(s.level(gi), u8::from(on));
+    }
+    let state = |cmd| submit(&h, cmd).state;
+    assert_eq!(state(Command::SetPaused(true)), RunState::Stopped, "nothing to pause");
+    assert_eq!(state(Command::SetPaused(false)), RunState::Stopped, "nothing to resume");
+    assert_eq!(state(Command::Run), RunState::Running);
+    assert_eq!(state(Command::SetPaused(false)), RunState::Running);
+    assert_eq!(state(Command::SetPaused(true)), RunState::Paused);
+    assert_eq!(state(Command::SetPaused(true)), RunState::Paused, "explicit, not a toggle");
+    assert_eq!(state(Command::SetPaused(false)), RunState::Running);
+    assert_eq!(state(Command::Pause), RunState::Paused);
+    assert_eq!(state(Command::Pause), RunState::Running, "the toggle still toggles");
+    assert_eq!(state(Command::Stop), RunState::Stopped);
+}
+
+#[test]
+fn multi_tick_steps_are_exact_and_interruptible() {
+    let (mut c, _) = toggle_circuit(FfTrigger::RisingEdge);
+    let sw = add(&mut c, ComponentKind::Switch { on: false, mode: bw_core::SwitchMode::Toggle });
+    let led = add(&mut c, ComponentKind::Led);
+    wire(&mut c, sw, 0, led, 0);
+    let net = Netlist::compile(&c).unwrap().output_net(sw, 0).unwrap() as usize;
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    let t0 = submit(&h, Command::Load { circuit: Arc::new(c.clone()), revision: 1 }).tick;
+    let s = submit(&h, Command::StepTicks(37));
+    assert_eq!((s.tick, s.step_remaining, s.state), (t0 + 37, 0, RunState::Stopped));
+    assert_eq!(submit(&h, Command::StepTicks(0)).tick, t0 + 37);
+    // Two steps in a row add up.
+    h.send(Command::StepTicks(1000));
+    assert_eq!(submit(&h, Command::StepTicks(500)).tick, t0 + 1537);
+    // A long step does not hold up other commands, and is not acknowledged
+    // (nor is what follows it) before it ends.
+    let step = h.submit(Command::StepTicks(u32::MAX));
+    let switch = h.submit(Command::SetSwitch(sw, true));
+    let s = wait_for(&h, |s| s.level(net) == L1);
+    assert!(s.step_remaining > 0 && s.step_remaining <= MAX_STEP_TICKS, "{}", s.step_remaining);
+    assert_eq!(s.processed, step - 1);
+    // Stop drops the rest; everything is acknowledged.
+    let s = submit(&h, Command::Stop);
+    assert_eq!((s.processed, s.step_remaining, s.state), (switch + 1, 0, RunState::Stopped));
+    assert!(s.tick < t0 + 1537 + u64::from(MAX_STEP_TICKS));
+    // Ignored while running, but acknowledged.
+    submit(&h, Command::Run);
+    let s = submit(&h, Command::StepTicks(1_000_000));
+    assert_eq!((s.step_remaining, s.state), (0, RunState::Running));
+    // Pausing ends a step in progress; a new circuit does too.
+    submit(&h, Command::SetPaused(true));
+    h.send(Command::StepTicks(MAX_STEP_TICKS));
+    assert_eq!(submit(&h, Command::SetPaused(true)).step_remaining, 0);
+    h.send(Command::StepTicks(MAX_STEP_TICKS));
+    assert_eq!(submit(&h, Command::Load { circuit: Arc::new(c), revision: 2 }).step_remaining, 0);
+}
+
+/// An error during a step ends it, with the error in the snapshot that
+/// acknowledges it.
+#[test]
+fn a_step_that_fails_is_acknowledged_as_halted() {
+    // A clock enables one of two tri-state drivers of a bus; the other one
+    // is always on: contention at the first rising edge.
+    let mut c = Circuit::new();
+    let vcc = add(&mut c, ComponentKind::Const { high: true });
+    let clk = add(&mut c, ComponentKind::Clock { half_period: 5 });
+    let led = add(&mut c, ComponentKind::Led);
+    for enable in [vcc, clk] {
+        let t = add(&mut c, ComponentKind::TriState);
+        wire(&mut c, vcc, 0, t, 0);
+        wire(&mut c, enable, 0, t, 1);
+        wire(&mut c, t, 0, led, 0);
+    }
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    let s = submit(&h, Command::Load { circuit: Arc::new(c), revision: 1 });
+    assert_eq!(s.error, None);
+    let s = submit(&h, Command::StepTicks(100));
+    assert!(matches!(s.error, Some(SimError::BusContention { .. })), "{:?}", s.error);
+    assert_eq!((s.state, s.step_remaining), (RunState::Halted, 0));
+}
+
+/// `cargo test --release -p bw-sim -- --ignored --nocapture batch_bench`:
+/// a batch of 500 edits on a 100,000-component circuit, and how long a
+/// switch waits while a long step runs.
+#[test]
+#[ignore = "benchmark; run manually"]
+fn batch_bench_100k() {
+    let mut c = Circuit::new();
+    let clk = add(&mut c, ComponentKind::Clock { half_period: 1 });
+    let mut prev = clk;
+    for i in 1..100_000 {
+        let n = add(&mut c, ComponentKind::Not);
+        wire(&mut c, if i % 100 == 0 { clk } else { prev }, 0, n, 0);
+        prev = n;
+    }
+    for i in 0..100_000 {
+        c.set_label(ComponentId(i), Some(format!("U{i}").into())).unwrap();
+    }
+    let h = SimHandle::spawn(Box::new(|| {})).unwrap();
+    let timed = |what: &str, cmd: Command| {
+        let start = Instant::now();
+        let seq = h.submit(cmd);
+        while h.snapshot().processed < seq {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        println!("{what}: {:?}", start.elapsed());
+    };
+    timed("load 100k labelled", Command::Load { circuit: Arc::new(c), revision: 1 });
+    let edits = (0..500)
+        .map(|i| Edit::AddComponent { kind: ComponentKind::Led, pos: GridPos::new(i, 0), rotation: Rotation::R0 })
+        .collect();
+    timed("batch of 500 edits", Command::EditBatch { edits, revision: 2 });
+    let edits = (0..500).map(|i| Edit::SetLabel(ComponentId(i), Some(format!("V{i}").into()))).collect();
+    timed("batch of 500 labels", Command::EditBatch { edits, revision: 3 });
+    timed("step 100 ticks", Command::StepTicks(100));
+    h.send(Command::StepTicks(MAX_STEP_TICKS));
+    timed("stop during a long step", Command::Stop);
 }
 
 /// `cargo test --release -p bw-sim -- --ignored --nocapture sim_bench`:

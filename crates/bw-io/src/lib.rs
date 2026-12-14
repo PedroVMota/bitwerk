@@ -34,6 +34,9 @@
 //!   Sequential`, the Digital Works compatible propagation). Every addition
 //!   has a default, so version 4 files load unchanged; a version 4 file
 //!   using any of them is refused.
+//! * **6** — component labels: a circuit (the root or a macro body) may have
+//!   `labels: [(id: (3), label: "U1"), ...]`, left out when empty. Version 5
+//!   files load unchanged; a version 5 file with labels is refused.
 //!
 //! Loading treats every file as hostile input: the size is capped *before*
 //! reading, RON nesting depth is bounded, object counts are bounded, and the
@@ -64,7 +67,7 @@ use thiserror::Error;
 /// Magic string identifying a bitwerk project.
 pub const FORMAT_MAGIC: &str = "bitwerk";
 /// Current (and highest understood) format version.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 /// Oldest version that can still be loaded (and is migrated).
 pub const OLDEST_VERSION: u32 = 1;
 /// Maximum accepted file size in bytes.
@@ -278,6 +281,9 @@ fn check_raw_limits(raw: &CircuitRaw) -> Result<(), IoError> {
     if raw.memories.len() > MAX_MEMORIES {
         return Err(IoError::LimitExceeded { what: "memories", limit: MAX_MEMORIES });
     }
+    if raw.labels.len() > MAX_COMPONENTS {
+        return Err(IoError::LimitExceeded { what: "labels", limit: MAX_COMPONENTS });
+    }
     Ok(())
 }
 
@@ -356,11 +362,9 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<Project, IoError> {
                 return Err(IoError::FeatureNotInVersion { version: header.version, feature });
             }
         }
-        if header.version < 5 {
-            let bodies = file.macros.iter().map(|m| &m.body);
-            if let Some(feature) = std::iter::once(&file.circuit).chain(bodies).find_map(v5_feature) {
-                return Err(IoError::FeatureNotInVersion { version: header.version, feature });
-            }
+        let mut circuits = std::iter::once(&file.circuit).chain(file.macros.iter().map(|m| &m.body));
+        if let Some(feature) = circuits.find_map(|c| newer_feature(c, header.version)) {
+            return Err(IoError::FeatureNotInVersion { version: header.version, feature });
         }
         check_raw_limits(&file.circuit)?;
         let table = build_table(file.macros)?;
@@ -378,8 +382,17 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<Project, IoError> {
     Ok(project)
 }
 
+/// A format 5 or 6 addition a circuit of a file of format `version` uses
+/// although that version does not have it.
+pub(crate) fn newer_feature(c: &CircuitRaw, version: u32) -> Option<&'static str> {
+    if version < 6 && !c.labels.is_empty() {
+        return Some("component labels");
+    }
+    if version < 5 { v5_feature(c) } else { None }
+}
+
 /// Format 5 additions used by a circuit (see the version history).
-pub(crate) fn v5_feature(c: &CircuitRaw) -> Option<&'static str> {
+fn v5_feature(c: &CircuitRaw) -> Option<&'static str> {
     if !c.notes.is_empty() {
         return Some("text annotations");
     }
@@ -459,8 +472,8 @@ fn upgrade_wires(version: u32, legacy: LegacyCircuit) -> Result<Circuit, IoError
 /// `upgrade_wires`. Version 3 → 4 adds macros and needs no change (a
 /// version 3 file using format 4 kinds is refused). Version 4 → 5 adds
 /// kinds, colours, notes and the simulation mode, all with defaults (a
-/// version 4 file using them is refused while parsing). Saving writes
-/// version 5.
+/// version 4 file using them is refused while parsing). Version 5 → 6 adds
+/// component labels, also optional. Saving writes version 6.
 ///
 /// # Errors
 /// [`IoError::FeatureNotInVersion`] for a version 1 file with version 2 content.
@@ -651,7 +664,7 @@ mod tests {
     fn roundtrip() {
         let p = sample();
         let text = save_to_string(&p).unwrap();
-        assert!(text.contains("version: 5") && text.contains("Free((") && text.contains("segments:"), "{text}");
+        assert!(text.contains("version: 6") && text.contains("Free((") && text.contains("segments:"), "{text}");
         let q = load_from_bytes(text.as_bytes()).unwrap();
         assert_eq!(q.name, "sample");
         assert_eq!(q.circuit.component_count(), 3);
@@ -667,7 +680,7 @@ mod tests {
         let text = save_to_string(&p).unwrap();
         let wrong = text.replace("\"bitwerk\"", "\"other\"");
         assert!(matches!(load_from_bytes(wrong.as_bytes()), Err(IoError::NotABitwerkFile)));
-        let future = text.replace("version: 5", "version: 99");
+        let future = text.replace("version: 6", "version: 99");
         assert!(matches!(load_from_bytes(future.as_bytes()), Err(IoError::UnsupportedVersion { found: 99 })));
     }
 
@@ -911,8 +924,8 @@ mod migration {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            if text.contains("version: 3,") || text.contains("version: 4,") {
-                continue; // see v3_fixtures_migrate_to_v4 / v4_fixtures_migrate_to_v5
+            if ["version: 3,", "version: 4,", "version: 5,"].iter().any(|v| text.contains(v)) {
+                continue; // see v3_fixtures_migrate_to_v4 and the modules `v5` and `v6`
             }
             if text.contains("version: 1,") {
                 v1 += 1;
@@ -1079,7 +1092,7 @@ mod v4 {
             p.circuit.check().unwrap();
             assert_eq!(p.circuit.component_count(), text.matches("kind:").count());
             let saved = crate::save_to_string(&p).unwrap();
-            assert!(saved.contains("version: 5") && !saved.contains("macros:"), "no macro table without macros");
+            assert!(saved.contains("version: 6") && !saved.contains("macros:"), "no macro table without macros");
             let q = crate::load_from_bytes(saved.as_bytes()).unwrap();
             assert_eq!(q.circuit.components().collect::<Vec<_>>(), p.circuit.components().collect::<Vec<_>>());
             assert_eq!(nets(&q.circuit), nets(&p.circuit));
@@ -1130,7 +1143,7 @@ mod v4 {
         }
         q.circuit.check().unwrap();
         // A format 3 file may not use macros.
-        let old = text.replace("version: 5", "version: 3");
+        let old = text.replace("version: 6", "version: 3");
         assert!(matches!(crate::load_from_bytes(old.as_bytes()), Err(crate::IoError::FeatureNotInVersion { .. })));
     }
 
@@ -1143,8 +1156,10 @@ mod v4 {
         assert_eq!(bwmacro::save_to_string(&f.table, f.root).unwrap(), text);
         let bad = |t: &str| bwmacro::load_from_bytes(t.as_bytes()).is_err();
         assert!(bad(&text.replace("bitwerk-macro", "bitwerk")), "magic");
-        assert!(bad(&text.replace("version: 2,", "version: 3,")), "version");
-        assert!(!bad(&text.replace("version: 2,", "version: 1,")), "version 1 still loads");
+        assert!(bad(&text.replace("version: 3,", "version: 4,")), "version");
+        for old in ["version: 1,", "version: 2,"] {
+            assert!(!bad(&text.replace("version: 3,", old)), "{old} still loads");
+        }
         assert!(bad(&text.replace("root: (", "root: (9")), "unknown root");
         assert!(bad("garbage"));
         assert!(bad(&"(".repeat(5000)), "deep nesting");
@@ -1203,7 +1218,7 @@ mod v5 {
 
     /// The format 4 fixtures (saved by the previous version, before format
     /// 5 existed) load with the same components, nets and macros, save as
-    /// format 5 and load back identically.
+    /// the current format and load back identically.
     #[test]
     fn v4_fixtures_migrate_to_v5() {
         let files = bitwerk_fixtures("4");
@@ -1212,7 +1227,7 @@ mod v5 {
             let p = crate::load_from_path(&path).unwrap();
             p.circuit.check().unwrap();
             let saved = crate::save_to_string(&p).unwrap();
-            assert!(saved.contains("version: 5,"), "{}", path.display());
+            assert!(saved.contains("version: 6,"), "{}", path.display());
             let q = crate::load_from_bytes(saved.as_bytes()).unwrap();
             assert!(q.circuit.content_eq(&p.circuit), "{}", path.display());
             assert_eq!(q.circuit.macros().len(), p.circuit.macros().len());
@@ -1254,7 +1269,7 @@ mod v5 {
         assert_eq!(q.circuit.eval_mode(), EvalMode::Sequential);
         assert_eq!(crate::save_to_string(&q).unwrap(), text);
         // The same file claiming to be format 4 is refused.
-        let old = text.replacen("version: 5,", "version: 4,", 1);
+        let old = text.replacen("version: 6,", "version: 4,", 1);
         assert!(matches!(crate::load_from_bytes(old.as_bytes()), Err(crate::IoError::FeatureNotInVersion { .. })));
     }
 
@@ -1273,5 +1288,139 @@ mod v5 {
             let t = text.replacen(from, to, 1);
             assert!(crate::load_from_bytes(t.as_bytes()).is_err(), "{from} -> {to} accepted");
         }
+    }
+}
+
+/// Format 6: component labels.
+#[cfg(test)]
+mod v6 {
+    use std::sync::Arc;
+
+    use bw_core::{Circuit, ComponentId, ComponentKind, Edit, GridPos, MacroDef, MacroId, Rotation};
+
+    use crate::{IoError, bwmacro};
+
+    /// The format 5 fixtures (saved by the previous version) load, save as
+    /// format 6 without a `labels` list and load back identically.
+    #[test]
+    fn v5_fixtures_migrate_to_v6() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for name in ["half-adder", "all-components", "macros-demo"] {
+            let old = std::fs::read_to_string(dir.join(format!("v5-{name}.bitwerk"))).unwrap();
+            assert!(old.contains("version: 5,"));
+            let p = crate::load_from_bytes(old.as_bytes()).unwrap();
+            p.circuit.check().unwrap();
+            assert_eq!(p.circuit.labels().len(), 0);
+            let saved = crate::save_to_string(&p).unwrap();
+            assert_eq!(saved, old.replacen("version: 5,", "version: 6,", 1), "only the version changes");
+            let q = crate::load_from_bytes(saved.as_bytes()).unwrap();
+            assert!(q.circuit.content_eq(&p.circuit), "{name}");
+        }
+    }
+
+    /// A labelled circuit with an instance of a macro with a labelled body.
+    fn project() -> crate::Project {
+        let mut body = Circuit::new_body();
+        let led = body.add_component(ComponentKind::Led, GridPos::new(0, 0), Rotation::R0).unwrap();
+        body.set_label(led, Some("U1".into())).unwrap();
+        let mut def = MacroDef::new("Lamp");
+        def.body = body;
+        let mut c = Circuit::new();
+        c.apply(&Edit::DefineMacro { id: MacroId(0), def: Arc::new(def) }).unwrap();
+        let shape = c.macros().get(MacroId(0)).unwrap().shape;
+        c.add_component(ComponentKind::Macro(shape), GridPos::new(0, 0), Rotation::R0).unwrap();
+        let not = c.add_component(ComponentKind::Not, GridPos::new(20, 0), Rotation::R0).unwrap();
+        c.add_component(ComponentKind::Led, GridPos::new(30, 0), Rotation::R0).unwrap();
+        // The same name as inside the macro: labels are per circuit.
+        c.set_label(ComponentId(0), Some("U1".into())).unwrap();
+        c.set_label(not, Some("_inv_2".into())).unwrap();
+        crate::Project { name: "v6".into(), circuit: c }
+    }
+
+    #[test]
+    fn labels_round_trip_in_the_root_and_in_macros() {
+        let p = project();
+        let text = crate::save_to_string(&p).unwrap();
+        let q = crate::load_from_bytes(text.as_bytes()).unwrap();
+        assert!(q.circuit.content_eq(&p.circuit));
+        assert_eq!(
+            q.circuit.labels().collect::<Vec<_>>(),
+            vec![(ComponentId(0), "U1"), (ComponentId(1), "_inv_2")],
+            "unlabelled parts stay unlabelled"
+        );
+        let (loaded, saved) =
+            (q.circuit.macros().get(MacroId(0)).unwrap(), p.circuit.macros().get(MacroId(0)).unwrap());
+        assert_eq!(loaded.def.body.find_label("U1"), Some(ComponentId(0)));
+        assert_eq!(loaded.hash, saved.hash);
+        assert_eq!(crate::save_to_string(&q).unwrap(), text);
+
+        let file = bwmacro::save_to_string(p.circuit.macros(), MacroId(0)).unwrap();
+        let part = bwmacro::load_from_bytes(file.as_bytes()).unwrap();
+        assert_eq!(part.def().unwrap().body.label(ComponentId(0)), Some("U1"));
+        assert_eq!(part.hash(), saved.hash);
+    }
+
+    /// The fuzzing seeds must be accepted, or they exercise nothing.
+    #[test]
+    fn fuzz_seeds_with_labels_load() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds");
+        let p = crate::load_from_path(&dir.join("load_project/labels-v6.bitwerk")).unwrap();
+        assert_eq!(p.circuit.labels().len(), 3);
+        let m = bwmacro::load_from_path(&dir.join("load_macro/labels-v3.bwmacro")).unwrap();
+        assert_eq!(m.def().unwrap().body.find_label("U1"), Some(ComponentId(2)));
+    }
+
+    #[test]
+    fn older_versions_may_not_have_labels() {
+        let p = project();
+        let refused = |r: Result<(), IoError>| {
+            assert!(matches!(&r, Err(IoError::FeatureNotInVersion { feature: "component labels", .. })), "{r:?}");
+        };
+        let text = crate::save_to_string(&p).unwrap().replacen("version: 6,", "version: 5,", 1);
+        refused(crate::load_from_bytes(text.as_bytes()).map(|_| ()));
+        // Only inside a macro.
+        let mut q = p.clone();
+        for id in [ComponentId(0), ComponentId(1)] {
+            q.circuit.set_label(id, None).unwrap();
+        }
+        let text = crate::save_to_string(&q).unwrap().replacen("version: 6,", "version: 5,", 1);
+        refused(crate::load_from_bytes(text.as_bytes()).map(|_| ()));
+        let file = bwmacro::save_to_string(p.circuit.macros(), MacroId(0)).unwrap();
+        refused(bwmacro::load_from_bytes(file.replacen("version: 3,", "version: 2,", 1).as_bytes()).map(|_| ()));
+    }
+
+    #[test]
+    fn hostile_labels_are_refused_with_a_clear_message() {
+        let file = |labels: &str, in_body: bool| {
+            let list = format!(
+                "components: [(id: (0), kind: Led, pos: (x: 0, y: 0)), (id: (1), kind: Led, pos: (x: 9, y: 0))], labels: [{labels}]"
+            );
+            let (body, root) =
+                if in_body { (list.as_str(), "components: []") } else { ("components: []", list.as_str()) };
+            format!(
+                r#"(format: "bitwerk", version: 6, name: "x", macros: [(id: (0), name: "m", body: ({body}))], circuit: ({root}))"#
+            )
+        };
+        let long = format!(r#"(id: (0), label: "{}")"#, "a".repeat(100_000));
+        for (labels, msg) in [
+            (r#"(id: (0), label: "1U")"#, "invalid label \"1U\" for component #0"),
+            (r#"(id: (0), label: "")"#, "invalid label"),
+            (r#"(id: (0), label: "a b")"#, "invalid label"),
+            (r#"(id: (0), label: "\u{1b}[31m")"#, "invalid label \"\\u{1b}[31m\""),
+            (r#"(id: (0), label: "Ação")"#, "invalid label"),
+            (long.as_str(), "invalid label"),
+            (r#"(id: (0), label: "A"), (id: (1), label: "A")"#, "label \"A\" is already used by component #0"),
+            (r#"(id: (0), label: "A"), (id: (0), label: "B")"#, "component #0 has more than one label"),
+            (r#"(id: (7), label: "A")"#, "label \"A\" belongs to component #7, which does not exist"),
+            (r#"(id: (0), label: "A", size: 3)"#, "size"),
+        ] {
+            for in_body in [false, true] {
+                match crate::load_from_bytes(file(labels, in_body).as_bytes()) {
+                    Err(IoError::Parse(m)) => assert!(m.contains(msg) && m.len() < 400, "{m} (expected {msg})"),
+                    other => panic!("{msg}: unexpected {other:?}"),
+                }
+            }
+        }
+        assert!(crate::load_from_bytes(file(r#"(id: (1), label: "A")"#, true).as_bytes()).is_ok());
     }
 }

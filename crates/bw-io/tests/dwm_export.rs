@@ -516,3 +516,20 @@ fn exports_keep_a_margin_from_the_page_edges() {
         }
     }
 }
+
+/// Labels are not exported, and the report says how many were left out.
+#[test]
+fn labels_are_left_out_and_reported() {
+    let path = examples().into_iter().find(|p| p.ends_with("half-adder.bitwerk")).unwrap();
+    let mut p = bw_io::load_from_path(&path).unwrap();
+    let (plain, report) = dwm::export_project(&p, "x.dwm").unwrap();
+    assert!(!report.to_text().contains("label left out"));
+    let ids: Vec<_> = p.circuit.components().map(|c| c.id).take(2).collect();
+    for (i, id) in ids.into_iter().enumerate() {
+        p.circuit.set_label(id, Some(format!("U{i}").into())).unwrap();
+    }
+    let (bytes, report) = dwm::export_project(&p, "x.dwm").unwrap();
+    assert_eq!(bytes, plain);
+    let note = report.notes.iter().find(|n| n.message.contains("label left out")).unwrap();
+    assert_eq!((note.severity, note.count), (dwm::Severity::Unsupported, 2));
+}

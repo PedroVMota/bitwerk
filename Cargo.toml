@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -14,10 +14,16 @@ bw-core = { path = "crates/bw-core" }
 bw-sim = { path = "crates/bw-sim" }
 bw-render = { path = "crates/bw-render" }
 bw-io = { path = "crates/bw-io" }
+bw-proto = { path = "crates/bw-proto" }
+bw-ipc = { path = "crates/bw-ipc" }
+bw-control = { path = "crates/bw-control" }
+bw-term = { path = "crates/bw-term" }
+bw-agent = { path = "crates/bw-agent" }
 
 # `wayland` and `x11` only affect Linux/BSD (winit needs at least one there).
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "wayland", "x11"] }
-egui = "0.37.0"
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "system_fonts", "wayland", "x11"] }
+# The fonts of the system and the emoji are for text the AI writes.
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 egui-wgpu = "0.37.0"
 # One native backend per OS: Metal (macOS), Vulkan/GL (Linux), DX12/Vulkan (Windows).
 # wgpu only compiles each backend on the targets that support it.
@@ -33,6 +39,15 @@ crossbeam-channel = "0.5.17"
 arc-swap = "1.9.5"
 serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
+serde_json = "1.0.157"
+# AI chat: local socket with caller identity, hidden terminal.
+interprocess = "2.4.11"
+# Markdown of the AI's messages (only the parser).
+pulldown-cmark = { version = "0.13.6", default-features = false }
+portable-pty = "0.9.0"
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# Safe process signals, to close the terminal's programs (Unix only).
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

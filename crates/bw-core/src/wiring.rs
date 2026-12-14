@@ -972,10 +972,10 @@ impl Circuit {
         let mut moves = Vec::new();
         for pin in 0..c.kind.pin_count() {
             let pr = PinRef { component: id, pin };
-            if let (Some(n), Some(pos)) = (self.pin_node.get(&pr).copied(), c.pin_pos(pin)) {
-                if self.pos(n) != pos {
-                    moves.push((n, pos));
-                }
+            if let (Some(n), Some(pos)) = (self.pin_node.get(&pr).copied(), c.pin_pos(pin))
+                && self.pos(n) != pos
+            {
+                moves.push((n, pos));
             }
         }
         if !moves.is_empty() {

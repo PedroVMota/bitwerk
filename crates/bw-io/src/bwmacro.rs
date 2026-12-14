@@ -4,15 +4,16 @@
 //! ```ron
 //! (
 //!     format: "bitwerk-macro",
-//!     version: 2,
+//!     version: 3,
 //!     root: (2),
 //!     macros: [ (id: (0), name: "Half adder", ...), ..., (id: (2), ...) ],
 //! )
 //! ```
 //!
-//! The records are those of the project format 5 (version 1 files: format 4). Loading treats the file
-//! as hostile input exactly like a project (size cap, RON depth limit,
-//! object limits, full validation, cycles / depth / flattened size refused).
+//! The records are those of the project format 6 (version 2 files: format
+//! 5, version 1: format 4). Loading treats the file as hostile input
+//! exactly like a project (size cap, RON depth limit, object limits, full
+//! validation, cycles / depth / flattened size refused).
 
 use std::path::Path;
 
@@ -23,9 +24,10 @@ use crate::{IoError, MAX_FILE_SIZE, MacroRecordIn, MacroRecordOut, build_table, 
 
 /// Magic string of a macro file.
 pub const MACRO_MAGIC: &str = "bitwerk-macro";
-/// Current macro file version: 2 = the records of project format 5 (new
-/// kinds, colours, notes); version 1 files (format 4 records) still load.
-pub const MACRO_VERSION: u32 = 2;
+/// Current macro file version: 3 = the records of project format 6
+/// (component labels). Version 2 (format 5: new kinds, colours, notes) and
+/// version 1 (format 4) files still load.
+pub const MACRO_VERSION: u32 = 3;
 /// File extension.
 pub const MACRO_EXT: &str = "bwmacro";
 
@@ -93,10 +95,9 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<MacroFile, IoError> {
         return Err(IoError::UnsupportedVersion { found: h.version });
     }
     let file: FileIn = opts.from_bytes(bytes).map_err(|e| IoError::Parse(e.to_string()))?;
-    if h.version < 2 {
-        if let Some(feature) = file.macros.iter().find_map(|m| crate::v5_feature(&m.body)) {
-            return Err(IoError::FeatureNotInVersion { version: 1, feature });
-        }
+    // Macro file version n holds project format n + 3 records.
+    if let Some(feature) = file.macros.iter().find_map(|m| crate::newer_feature(&m.body, h.version + 3)) {
+        return Err(IoError::FeatureNotInVersion { version: h.version, feature });
     }
     let root = file.root;
     let table = build_table(file.macros)?;

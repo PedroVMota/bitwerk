@@ -10,15 +10,17 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use bw_core::{Circuit, ComponentKind, MacroShape, Rotation};
+use bw_core::{Circuit, Component, ComponentKind, MacroShape, MacroTable, Rotation};
 use bw_render::symbols::{SymbolKind, SymbolStyle};
 use egui::{Color32, Pos2, Rect, Shape, Stroke, Vec2};
 
 /// Items (boxes or wires) a thumbnail draws at most; more are sampled.
 const THUMB_ITEMS: usize = 3000;
 
-/// A component of a thumbnail: where it is and how to draw its symbol.
-struct Item {
+/// How one component is drawn without the GPU canvas: where it is and its
+/// symbol. Also used for what the visual diff draws itself.
+#[derive(Clone)]
+pub(crate) struct Drawn {
     /// Top-left of the (rotated) bounds.
     min: (i32, i32),
     /// Unrotated size.
@@ -29,12 +31,70 @@ struct Item {
     mac: Option<(Arc<bw_core::MacroDef>, MacroShape, u64)>,
 }
 
+#[allow(clippy::cast_precision_loss, reason = "grid coordinates are far below 2^24 in practice")]
+impl Drawn {
+    /// `table`: the definitions of the circuit `comp` is in.
+    pub(crate) fn of(comp: &Component, table: &MacroTable) -> Self {
+        let b = comp.bounds();
+        let mac = match comp.kind {
+            ComponentKind::Macro(shape) => table.get(shape.def).map(|e| (Arc::clone(&e.def), shape, e.hash)),
+            _ => None,
+        };
+        Self {
+            min: (b.min.x, b.min.y),
+            size: comp.kind.size(),
+            rot: comp.rotation,
+            sym: SymbolKind::of(&comp.kind),
+            mac,
+        }
+    }
+
+    /// The body (rotated) in grid units.
+    pub(crate) fn body(&self) -> Rect {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let size = if matches!(self.rot, Rotation::R90 | Rotation::R270) { Vec2::new(h, w) } else { Vec2::new(w, h) };
+        Rect::from_min_size(Pos2::new(self.min.0 as f32, self.min.1 as f32), size)
+    }
+
+    /// The symbol at `scale` points per grid unit; `map` takes grid units
+    /// to the screen.
+    pub(crate) fn mesh(
+        &self,
+        style: SymbolStyle,
+        scale: f32,
+        opacity: f32,
+        map: impl Fn(f32, f32) -> Pos2,
+    ) -> egui::Mesh {
+        let to_screen = |p| self.to_screen(p, &map);
+        match &self.mac {
+            Some((def, shape, hash)) => {
+                let verts = crate::icons::macro_mesh(def, shape, *hash);
+                crate::icons::vertices_mesh(&verts, scale, opacity, to_screen)
+            }
+            None => crate::icons::build_mesh(self.sym, style, 2, opacity, scale, to_screen),
+        }
+    }
+
+    /// A point of the symbol on the screen: the mapping of the canvas shader
+    /// (`sym_to_world`).
+    pub(crate) fn to_screen(&self, p: [f32; 2], map: impl Fn(f32, f32) -> Pos2) -> Pos2 {
+        let (w, h) = (self.size.0 as f32, self.size.1 as f32);
+        let r = match self.rot {
+            Rotation::R0 => p,
+            Rotation::R90 => [h - p[1], p[0]],
+            Rotation::R180 => [w - p[0], h - p[1]],
+            Rotation::R270 => [p[1], w - p[0]],
+        };
+        map(self.min.0 as f32 + r[0], self.min.1 as f32 + r[1])
+    }
+}
+
 /// Pre-computed geometry of a state, in grid units, and the shapes of the
 /// last size it was painted at.
 pub(crate) struct Thumb {
     lo: Pos2,
     hi: Pos2,
-    items: Vec<Item>,
+    items: Vec<Drawn>,
     /// Wire segments `(x1, y1, x2, y2)`.
     wires: Vec<(i32, i32, i32, i32)>,
     /// Shapes relative to the rectangle's top-left, for `(size, style, dark)`.
@@ -61,19 +121,7 @@ impl Thumb {
             grow(b.min.x, b.min.y);
             grow(b.max.x, b.max.y);
             if i % stride_c == 0 {
-                let mac = match comp.kind {
-                    ComponentKind::Macro(shape) => {
-                        c.macros().get(shape.def).map(|e| (Arc::clone(&e.def), shape, e.hash))
-                    }
-                    _ => None,
-                };
-                items.push(Item {
-                    min: (b.min.x, b.min.y),
-                    size: comp.kind.size(),
-                    rot: comp.rotation,
-                    sym: SymbolKind::of(&comp.kind),
-                    mac,
-                });
+                items.push(Drawn::of(comp, c.macros()));
             }
         }
         let stride_w = c.segment_count().div_ceil(THUMB_ITEMS).max(1);
@@ -118,7 +166,7 @@ impl Thumb {
 
     /// Background, wires and components fitted into `rect`.
     fn shapes(&self, rect: Rect, style: SymbolStyle, dark: bool) -> Vec<Shape> {
-        let (bg, wire, body) = if dark {
+        let (bg, wire, fill) = if dark {
             (Color32::from_gray(22), Color32::from_rgb(90, 190, 120), Color32::from_gray(170))
         } else {
             (Color32::from_gray(246), Color32::from_rgb(30, 140, 70), Color32::from_gray(80))
@@ -137,36 +185,18 @@ impl Thumb {
         }
         let detailed = self.items.len() <= THUMB_SYMBOLS;
         for it in &self.items {
-            #[allow(clippy::cast_precision_loss, reason = "grid coordinates are far below 2^24 in practice")]
-            let (mx, my, w, h) = (it.min.0 as f32, it.min.1 as f32, it.size.0 as f32, it.size.1 as f32);
-            let (rw, rh) = if matches!(it.rot, Rotation::R90 | Rotation::R270) { (h, w) } else { (w, h) };
-            let box_rect = Rect::from_min_max(map(mx, my), map(mx + rw, my + rh));
-            if !detailed || scale * w.min(h) < 4.0 {
+            let body = it.body();
+            let box_rect = Rect::from_min_max(map(body.min.x, body.min.y), map(body.max.x, body.max.y));
+            if !detailed || scale * body.width().min(body.height()) < 4.0 {
                 let r = if box_rect.width() < 1.5 || box_rect.height() < 1.5 {
                     Rect::from_center_size(box_rect.center(), Vec2::splat(1.5))
                 } else {
                     box_rect
                 };
-                out.push(Shape::rect_filled(r, 0.0, body.gamma_multiply(0.8)));
+                out.push(Shape::rect_filled(r, 0.0, fill.gamma_multiply(0.8)));
                 continue;
             }
-            // Same mapping as the canvas shader (`sym_to_world`).
-            let to_screen = |p: [f32; 2]| {
-                let r = match it.rot {
-                    Rotation::R0 => p,
-                    Rotation::R90 => [h - p[1], p[0]],
-                    Rotation::R180 => [w - p[0], h - p[1]],
-                    Rotation::R270 => [p[1], w - p[0]],
-                };
-                map(mx + r[0], my + r[1])
-            };
-            let mesh = match &it.mac {
-                Some((def, shape, hash)) => {
-                    let verts = crate::icons::macro_mesh(def, shape, *hash);
-                    crate::icons::vertices_mesh(&verts, scale, 1.0, to_screen)
-                }
-                None => crate::icons::build_mesh(it.sym, style, 2, 1.0, scale, to_screen),
-            };
+            let mesh = it.mesh(style, scale, 1.0, map);
             if !mesh.is_empty() {
                 out.push(Shape::mesh(mesh));
             }

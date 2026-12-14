@@ -110,7 +110,7 @@ impl MacroShape {
         if self.inputs > MAX_MACRO_INPUTS || self.outputs > MAX_MACRO_INPUTS || pins > 255 {
             return false;
         }
-        if self.width < MIN_MACRO_WIDTH || self.width > MAX_MACRO_WIDTH || self.width % 2 != 0 {
+        if self.width < MIN_MACRO_WIDTH || self.width > MAX_MACRO_WIDTH || !self.width.is_multiple_of(2) {
             return false;
         }
         if self.outputs < 64 && self.tristate >> self.outputs != 0 {

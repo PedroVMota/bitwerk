@@ -5,6 +5,13 @@
 //! * `bw-sim`: simulation engine (commands in via channel, snapshots out via
 //!   `ArcSwap`, never blocks the UI);
 //! * `bw-scene`: rebuilds GPU instance arrays + R-tree after edits;
+//! * `bw-recovery`: writes the recovery copy of unsaved AI edits (started by
+//!   the first one);
+//! * only while the AI chat or external control is in use: the socket
+//!   server of `bw-ipc`, `bw-control` (lets its requests in), one short-lived
+//!   `bw-ai-work` per command that looks or tests, `bw-chat` (saves chats)
+//!   and the threads of the AI session (`bw-agent`, `bw-term`);
+//! * `bw-diff` and `bw-behaviour`: compare two versions of a circuit;
 //! * short-lived worker for generating the debug stress circuit;
 //! * short-lived workers for Digital Works imports (`bw-dw-import`: one
 //!   `.dwm` file; `bw-dw-folder`: a folder of macros into the library,
@@ -21,20 +28,31 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod batch;
 mod canvas;
+mod chat;
+mod control;
+mod diff_view;
 mod dwexport;
 mod dwimport;
+#[cfg(test)]
+mod headless;
 mod hier;
 mod history;
 mod icons;
+mod journal;
 mod kind_props;
+mod labels;
 mod macro_props;
 mod memwin;
 mod menu;
 mod parts;
+mod paths;
+mod recovery;
 mod scene_worker;
 mod stress;
 mod sweep;
+mod term_view;
 mod thumb;
 
 /// The app icon (256 px), generated from the symbol geometry by `bw-icon`.
@@ -57,6 +75,11 @@ fn main() -> eframe::Result {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn")),
         )
         .init();
+
+    // Development: the chat panel alone, with a fake AI and no circuit.
+    if std::env::args().any(|a| a == "--chat-demo") {
+        return chat::demo::run();
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("bitwerk")

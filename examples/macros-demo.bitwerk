@@ -1,6 +1,6 @@
 (
     format: "bitwerk",
-    version: 5,
+    version: 6,
     name: "Macros demo",
     macros: [
         (

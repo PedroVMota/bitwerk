@@ -155,11 +155,11 @@ pub struct FlattenCache {
 impl FlattenCache {
     fn get(&mut self, table: &MacroTable, id: MacroId, stats: &mut CompileStats) -> Option<Arc<Template>> {
         let e = table.get(id)?;
-        if let Some((h, t)) = self.templates.get(&id) {
-            if *h == e.hash {
-                stats.templates_reused += 1;
-                return Some(Arc::clone(t));
-            }
+        if let Some((h, t)) = self.templates.get(&id)
+            && *h == e.hash
+        {
+            stats.templates_reused += 1;
+            return Some(Arc::clone(t));
         }
         let iface: Vec<ComponentId> = e.def.interface().iter().map(|p| p.tag).collect();
         let t = Arc::new(Template::build(&e.def.body, &iface));

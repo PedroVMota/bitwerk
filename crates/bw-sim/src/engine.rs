@@ -1,5 +1,11 @@
 //! Simulation thread, command channel and lock-free snapshot publication.
+//!
+//! Commands are numbered 1, 2, 3, … in the order they are sent.
+//! [`SimHandle::submit`] returns a command's number, and a snapshot with
+//! [`Snapshot::processed`] at or above it shows that command's full effect,
+//! so a caller can tell when its `Run`, switch or step has happened.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -20,6 +26,11 @@ const MEMORY_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum ticks simulated per loop iteration before checking commands again,
 /// so a high tick rate can never make the thread unresponsive.
 const MAX_TICKS_PER_BATCH: u32 = 10_000;
+/// Longest time spent on a [`Command::StepTicks`] before checking commands
+/// again (at least one tick is simulated each time).
+const STEP_SLICE: Duration = Duration::from_millis(4);
+/// Most ticks one [`Command::StepTicks`] can leave to simulate.
+pub const MAX_STEP_TICKS: u32 = 1_000_000;
 /// Hard ceiling for the tick rate.
 pub const MAX_TICK_RATE: f64 = 1_000_000.0;
 
@@ -57,6 +68,13 @@ pub enum Command {
         edit: Edit,
         revision: u64,
     },
+    /// Several edits, applied in order with a single recompilation (none if
+    /// no edit needs it). The sender has already applied them all to its own
+    /// copy, so they are known to be valid: this is not a transaction.
+    EditBatch {
+        edits: Vec<Edit>,
+        revision: u64,
+    },
     SetSwitch(ComponentId, bool),
     /// Which circuit the UI shows: `[]` = the root, otherwise the instance
     /// path of one macro instance (each id is an instance in the previous
@@ -70,10 +88,30 @@ pub enum Command {
     Stop,
     /// Toggles pause/resume.
     Pause,
+    /// Pauses a running simulation (`true`) or resumes a paused one
+    /// (`false`); no effect if it already is, or if it is stopped or halted.
+    /// `true` also ends a [`Command::StepTicks`] in progress.
+    SetPaused(bool),
+    /// Advances to the next clock edge(s); ignored while running or halted.
     Step(StepMode),
+    /// Advances this many ticks (at most [`MAX_STEP_TICKS`]); ignored while
+    /// running or halted. A long step is done in slices, and commands sent
+    /// meanwhile take effect between two ticks: wait for the step's number
+    /// in [`Snapshot::processed`] before sending what must come after it.
+    /// Another `StepTicks` adds its ticks; `Run`, `Stop`, `Pause`,
+    /// `SetPaused(true)`, `Load` and a simulation error drop the rest.
+    StepTicks(u32),
     /// Simulation ticks per second while running.
     SetTickRate(f64),
     Shutdown,
+}
+
+impl Command {
+    /// Does it change the simulator's copy of the circuit (rather than act
+    /// on the compiled state)? A later `Load` makes it pointless.
+    fn changes_model(&self) -> bool {
+        matches!(self, Self::Load { .. } | Self::Edit { .. } | Self::EditBatch { .. })
+    }
 }
 
 /// Immutable view of the simulation, published after changes.
@@ -83,6 +121,13 @@ pub struct Snapshot {
     pub generation: u64,
     /// Circuit revision these values belong to.
     pub revision: u64,
+    /// Number of the last command whose effect is complete, as is that of
+    /// every earlier one (see [`SimHandle::submit`]). While a
+    /// [`Command::StepTicks`] is in progress it stays just below that
+    /// command. Ignored commands count too: check `state` and `error`.
+    pub processed: u64,
+    /// Ticks a [`Command::StepTicks`] in progress still has to simulate.
+    pub step_remaining: u32,
     pub state: RunState,
     pub tick: u64,
     /// Four-state level of every net, packed 2 bits per net (16 per word,
@@ -107,6 +152,8 @@ impl Snapshot {
         Self {
             generation: 0,
             revision: 0,
+            processed: 0,
+            step_remaining: 0,
             state: RunState::Stopped,
             tick: 0,
             values: Vec::new(),
@@ -136,8 +183,13 @@ pub struct MemoryView {
 }
 
 /// Owner handle of the simulation thread. Dropping it shuts the thread down.
+///
+/// Commands are sent from one thread (the handle is not `Sync`), which keeps
+/// their numbers in sending order without a lock.
 pub struct SimHandle {
-    tx: Sender<Command>,
+    tx: Sender<(u64, Command)>,
+    /// Number of the last command sent.
+    sent: Cell<u64>,
     snapshot: Arc<ArcSwap<Snapshot>>,
     memory: Arc<ArcSwapOption<MemoryView>>,
     thread: Option<JoinHandle<()>>,
@@ -157,14 +209,25 @@ impl SimHandle {
         let thread = std::thread::Builder::new()
             .name("bw-sim".into())
             .spawn(move || Worker::new(rx, snap2, mem2, on_publish).run())?;
-        Ok(Self { tx, snapshot, memory, thread: Some(thread) })
+        Ok(Self { tx, sent: Cell::new(0), snapshot, memory, thread: Some(thread) })
     }
 
     /// Non-blocking send. Errors (thread gone) are logged and ignored.
     pub fn send(&self, cmd: Command) {
-        if self.tx.send(cmd).is_err() {
+        let _ = self.submit(cmd);
+    }
+
+    /// Like [`Self::send`], and returns the command's number: it has taken
+    /// full effect once [`Snapshot::processed`] reaches it. If the thread is
+    /// gone that never happens, so a waiting caller needs a time limit.
+    #[must_use = "use `send` if the number is not needed"]
+    pub fn submit(&self, cmd: Command) -> u64 {
+        let seq = self.sent.get() + 1;
+        self.sent.set(seq);
+        if self.tx.send((seq, cmd)).is_err() {
             tracing::error!("simulation thread is gone");
         }
+        seq
     }
 
     /// Latest snapshot. Wait-free.
@@ -182,7 +245,7 @@ impl SimHandle {
 
 impl Drop for SimHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Shutdown);
+        self.send(Command::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -191,7 +254,7 @@ impl Drop for SimHandle {
 
 #[allow(clippy::struct_excessive_bools, reason = "independent worker flags")]
 struct Worker {
-    rx: Receiver<Command>,
+    rx: Receiver<(u64, Command)>,
     out: Arc<ArcSwap<Snapshot>>,
     mem_out: Arc<ArcSwapOption<MemoryView>>,
     on_publish: Box<dyn Fn() + Send>,
@@ -218,6 +281,12 @@ struct Worker {
     mem_generation: u64,
     last_mem_publish: Instant,
     revision: u64,
+    /// Number of the last command handled.
+    handled: u64,
+    /// Ticks left of the multi-tick step in progress (0 = none), and the
+    /// number of the command that started it.
+    step_remaining: u32,
+    step_seq: u64,
     state: RunState,
     error: Option<SimError>,
     tick_period: Duration,
@@ -229,7 +298,7 @@ struct Worker {
 
 impl Worker {
     fn new(
-        rx: Receiver<Command>,
+        rx: Receiver<(u64, Command)>,
         out: Arc<ArcSwap<Snapshot>>,
         mem_out: Arc<ArcSwapOption<MemoryView>>,
         on_publish: Box<dyn Fn() + Send>,
@@ -255,6 +324,9 @@ impl Worker {
             mem_generation: 0,
             last_mem_publish: now,
             revision: 0,
+            handled: 0,
+            step_remaining: 0,
+            step_seq: 0,
             state: RunState::Stopped,
             error: None,
             tick_period: Duration::from_millis(50),
@@ -271,6 +343,9 @@ impl Worker {
             let mut deadline: Option<Instant> = None;
             if self.state == RunState::Running {
                 deadline = Some(self.next_tick);
+            }
+            if self.step_remaining > 0 {
+                deadline = Some(Instant::now());
             }
             if self.dirty {
                 let p = self.last_publish + PUBLISH_INTERVAL;
@@ -294,10 +369,11 @@ impl Worker {
                 batch.extend(self.rx.try_iter());
                 // Coalesce: a `Load` supersedes every earlier `Load`/`Edit`,
                 // and all queued edits share one recompilation.
-                let last_load = batch.iter().rposition(|c| matches!(c, Command::Load { .. }));
-                for (i, cmd) in batch.into_iter().enumerate() {
+                let last_load = batch.iter().rposition(|(_, c)| matches!(c, Command::Load { .. }));
+                for (i, (seq, cmd)) in batch.into_iter().enumerate() {
+                    self.handled = seq;
                     let superseded = last_load.is_some_and(|l| i < l);
-                    if superseded && matches!(cmd, Command::Load { .. } | Command::Edit { .. }) {
+                    if superseded && cmd.changes_model() {
                         continue;
                     }
                     if !self.handle(cmd) {
@@ -310,6 +386,9 @@ impl Worker {
             }
             if self.state == RunState::Running {
                 self.run_due_ticks();
+            }
+            if self.step_remaining > 0 {
+                self.run_step_slice();
             }
             if self.dirty && self.last_publish.elapsed() >= PUBLISH_INTERVAL {
                 self.publish();
@@ -381,7 +460,7 @@ impl Worker {
     /// Returns `false` on shutdown.
     fn handle(&mut self, cmd: Command) -> bool {
         // Everything except model changes acts on the compiled state.
-        if !matches!(cmd, Command::Load { .. } | Command::Edit { .. }) {
+        if !cmd.changes_model() {
             self.compile_if_needed();
         }
         match cmd {
@@ -394,17 +473,16 @@ impl Worker {
                 drop(circuit);
                 self.needs_compile = true;
                 self.fresh = true;
+                self.step_remaining = 0;
             }
             Command::Edit { edit, revision } => {
                 self.revision = revision;
-                if let Err(e) = self.circuit.apply(&edit) {
-                    // Cannot happen while UI and simulator replay the same
-                    // edits; logged so a divergence would be noticed.
-                    tracing::error!("simulator could not apply {edit:?}: {e}");
-                } else if edit.affects_netlist() {
-                    self.needs_compile = true;
-                } else {
-                    self.apply_live_edit(&edit);
+                self.apply_edit(&edit);
+            }
+            Command::EditBatch { edits, revision } => {
+                self.revision = revision;
+                for edit in &edits {
+                    self.apply_edit(edit);
                 }
             }
             Command::WatchMemory(id) => {
@@ -432,6 +510,7 @@ impl Worker {
                 }
             }
             Command::Run => {
+                self.step_remaining = 0;
                 if self.state == RunState::Halted {
                     self.reset();
                 }
@@ -441,22 +520,25 @@ impl Worker {
                 }
             }
             Command::Stop => {
+                self.step_remaining = 0;
                 self.reset();
                 if self.state != RunState::Halted {
                     self.state = RunState::Stopped;
                 }
             }
-            Command::Pause => match self.state {
-                RunState::Running => self.state = RunState::Paused,
-                RunState::Paused => {
-                    self.state = RunState::Running;
-                    self.next_tick = Instant::now() + self.tick_period;
-                }
-                RunState::Stopped | RunState::Halted => {}
-            },
+            Command::Pause => self.set_paused(self.state != RunState::Paused),
+            Command::SetPaused(paused) => self.set_paused(paused),
             Command::Step(mode) => {
                 if matches!(self.state, RunState::Stopped | RunState::Paused) {
                     self.step(mode);
+                }
+            }
+            Command::StepTicks(ticks) => {
+                if matches!(self.state, RunState::Stopped | RunState::Paused) && ticks > 0 {
+                    if self.step_remaining == 0 {
+                        self.step_seq = self.handled;
+                    }
+                    self.step_remaining = self.step_remaining.saturating_add(ticks).min(MAX_STEP_TICKS);
                 }
             }
             Command::SetTickRate(rate) => {
@@ -468,23 +550,55 @@ impl Worker {
         true
     }
 
+    fn set_paused(&mut self, paused: bool) {
+        match self.state {
+            RunState::Running if paused => self.state = RunState::Paused,
+            RunState::Paused if !paused => {
+                self.state = RunState::Running;
+                self.next_tick = Instant::now() + self.tick_period;
+                self.step_remaining = 0;
+            }
+            _ => {}
+        }
+        if paused {
+            self.step_remaining = 0;
+        }
+    }
+
+    /// Applies one edit to the simulator's copy of the circuit.
+    fn apply_edit(&mut self, edit: &Edit) {
+        if let Err(e) = self.circuit.apply(edit) {
+            // Cannot happen while UI and simulator replay the same
+            // edits; logged so a divergence would be noticed.
+            tracing::error!("simulator could not apply {edit:?}: {e}");
+        } else if edit.affects_netlist() {
+            self.needs_compile = true;
+        } else {
+            self.apply_live_edit(edit);
+        }
+    }
+
     /// Applies a memory edit to the running state (no recompilation).
     fn apply_live_edit(&mut self, edit: &Edit) {
-        if self.needs_compile {
-            return; // the next compilation picks the contents up from the circuit
-        }
         let Some(sim) = self.sim.as_mut() else { return };
-        let r = match edit {
+        let id = match edit {
             Edit::SetMemoryWord { id, addr, value } => {
-                sim.write_memory_word(*id, usize::try_from(*addr).unwrap_or(usize::MAX), *value)
+                sim.poke_memory_word(*id, usize::try_from(*addr).unwrap_or(usize::MAX), *value);
+                *id
             }
-            Edit::SetMemory { id, .. } => match self.circuit.memory(*id) {
-                Some(image) => sim.load_memory(*id, &image),
-                None => Ok(()),
-            },
-            _ => Ok(()),
+            Edit::SetMemory { id, .. } => {
+                let Some(image) = self.circuit.memory(*id) else { return };
+                sim.poke_memory(*id, &image);
+                *id
+            }
+            _ => return,
         };
-        self.apply(r);
+        // A pending compilation takes over the words just written (see
+        // `SimState::transfer_from`) and evaluates everything anyway.
+        if !self.needs_compile {
+            let r = sim.reevaluate(id);
+            self.apply(r);
+        }
     }
 
     fn reset(&mut self) {
@@ -528,6 +642,26 @@ impl Worker {
         }
     }
 
+    /// Continues the multi-tick step in progress for at most [`STEP_SLICE`].
+    fn run_step_slice(&mut self) {
+        let start = Instant::now();
+        self.dirty = true;
+        while self.step_remaining > 0 {
+            let Some(sim) = self.sim.as_mut() else {
+                self.step_remaining = 0;
+                return;
+            };
+            if let Err(e) = sim.tick() {
+                self.halt(e);
+                return;
+            }
+            self.step_remaining -= 1;
+            if start.elapsed() >= STEP_SLICE {
+                return;
+            }
+        }
+    }
+
     fn run_due_ticks(&mut self) {
         let now = Instant::now();
         let mut n = 0u32;
@@ -557,6 +691,7 @@ impl Worker {
         tracing::warn!("simulation halted: {e}");
         self.error = Some(e);
         self.state = RunState::Halted;
+        self.step_remaining = 0;
         self.dirty = true;
     }
 
@@ -567,6 +702,8 @@ impl Worker {
         self.out.store(Arc::new(Snapshot {
             generation: self.generation,
             revision: self.revision,
+            processed: if self.step_remaining > 0 { self.step_seq - 1 } else { self.handled },
+            step_remaining: self.step_remaining,
             state: self.state,
             tick,
             values,
