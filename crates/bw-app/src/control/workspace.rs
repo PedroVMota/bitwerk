@@ -370,19 +370,19 @@ impl Workspace {
 
     /// Gives up an empty workspace, for one that is found again.
     pub fn discard(self) {
-        if let Some(folder) = &self.folder {
-            remove(folder);
+        let Self { folder, _held: held, .. } = self;
+        // Windows may keep a folder while a file in it is open.
+        drop(held);
+        if let Some(folder) = folder {
+            remove(&folder);
         }
     }
 
     /// The project is closed. The chats of one that was never saved go with
     /// it.
     pub fn close(self) {
-        if self.record.path.is_none()
-            && self.record.was.is_none()
-            && let Some(folder) = &self.folder
-        {
-            remove(folder);
+        if self.record.path.is_none() && self.record.was.is_none() {
+            self.discard();
         }
     }
 }

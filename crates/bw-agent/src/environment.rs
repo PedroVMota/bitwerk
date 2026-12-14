@@ -245,6 +245,8 @@ mod tests {
         );
     }
 
+    // Unix paths: elsewhere they are not absolute and `:` does not separate.
+    #[cfg(unix)]
     #[test]
     fn our_folder_comes_first_and_no_folder_twice() {
         let path = join(

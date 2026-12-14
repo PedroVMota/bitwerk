@@ -245,7 +245,8 @@ fn the_first_message_starts_the_ai_and_is_sent() {
 
 #[test]
 fn messages_wait_can_be_changed_and_are_sent_in_order() {
-    let mut rig = Rig::new(vec![vec![wait(2_000)], vec![], vec![]]);
+    // Long enough to still be at work after all the frames below.
+    let mut rig = Rig::new(vec![vec![wait(6_000)], vec![], vec![]]);
     rig.write("one");
     rig.until("work", WORKING);
     rig.write("two");

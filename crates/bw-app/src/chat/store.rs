@@ -253,6 +253,8 @@ impl Worker {
             json(&mut text, line)?;
         }
         file.write_all(&text)?;
+        // Windows may refuse to replace a file that is open.
+        drop(file);
         size += text.len() as u64;
         if size > MAX_FILE {
             self.shorten(&header.id)?;

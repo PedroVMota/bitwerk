@@ -38,8 +38,11 @@ const PATIENCE: Duration = Duration::from_secs(30);
 fn bwerk_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        // `target/debug/deps/bitwerk-…`
-        let dir = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_owned();
+        // Where cargo puts test programs below `target/debug` depends on its
+        // version: `deps/bitwerk-…` or `build/bw-app/<hash>/out/bitwerk-…`.
+        let test = std::env::current_exe().unwrap();
+        let profile = |dir: &&Path| dir.file_name().is_some_and(|n| n == "debug" || n == "release");
+        let dir = test.ancestors().find(profile).unwrap().to_owned();
         let mut build = std::process::Command::new(env!("CARGO"));
         build.args(["build", "--quiet", "--offline", "-p", "bw-cli", "--target-dir"]).arg(dir.parent().unwrap());
         if dir.file_name().is_some_and(|n| n == "release") {
